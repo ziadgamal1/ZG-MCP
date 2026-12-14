@@ -9,8 +9,6 @@ namespace ZG.Mcp.Revit.Tools
 {
     public static class Z1Resources
     {
-        public const string StandardsPlaceholder = "ISO 19650 standard file arrives in Z5";
-
         public static void RegisterAll(ResourceRegistry resources, RevitDispatcher dispatcher)
         {
             resources.Register(new ResourceDefinition(
@@ -56,13 +54,13 @@ namespace ZG.Mcp.Revit.Tools
 
             resources.Register(new ResourceDefinition(
                 uri: "revit://standards",
-                name: "Office BIM Standards",
-                description: "Office BIM standards document (ISO 19650 naming, worksets, view templates, required parameters).",
-                mimeType: "text/plain",
+                name: "ISO 19650 BIM Standards",
+                description: "ISO 19650-2 (UK National Annex) container naming pattern, field code lists, status/revision codes, and CDE states (loads %LOCALAPPDATA%\\ZG-MCP\\standards\\iso19650.json or built-in default).",
+                mimeType: "application/json",
                 handler: _ => Task.FromResult(new ResourceContentResult(
                     "revit://standards",
-                    "text/plain",
-                    StandardsPlaceholder))));
+                    "application/json",
+                    Iso19650StandardsLoader.LoadJson()))));
         }
     }
 }

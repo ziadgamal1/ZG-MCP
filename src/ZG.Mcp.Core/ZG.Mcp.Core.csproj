@@ -13,4 +13,8 @@
     <PackageReference Include="Newtonsoft.Json" Version="13.0.1" />
   </ItemGroup>
 
+  <ItemGroup>
+    <EmbeddedResource Include="..\..\standards\iso19650.json" LogicalName="ZG.Mcp.Core.standards.iso19650.json" />
+  </ItemGroup>
+
 </Project>

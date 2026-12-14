@@ -1,6 +1,6 @@
 ; ZG MCP — Per-user Inno Setup 6 installer (Revit 2022–2027 + stdio shim + AI app auto-connect)
 #ifndef AppVersion
-  #define AppVersion "0.2.0"
+  #define AppVersion "1.0.0"
 #endif
 
 [Setup]
@@ -30,6 +30,9 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Files]
 ; Stdio shim (always installed to %LOCALAPPDATA%\ZG-MCP\bin)
 Source: "..\..\src\ZG.Mcp.Shim\bin\Release\net8.0\*"; DestDir: "{localappdata}\ZG-MCP\bin"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+; Default ISO 19650 standards file (preserved if customized by user)
+Source: "..\..\standards\iso19650.json"; DestDir: "{localappdata}\ZG-MCP\standards"; Flags: onlyifdoesntexist
 
 ; Revit 2022
 Source: "..\..\src\ZG.Mcp.Revit\bin\Release R22\*.dll"; DestDir: "{userappdata}\Autodesk\Revit\Addins\2022\ZG.Mcp"; Flags: ignoreversion; Check: IsRevitYearSelected('2022')

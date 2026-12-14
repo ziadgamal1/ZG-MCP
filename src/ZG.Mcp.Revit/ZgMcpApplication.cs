@@ -65,6 +65,9 @@ namespace ZG.Mcp.Revit
             Z2ModifyTools.RegisterAll(registry, _dispatcher);
             Z3MepCreateTools.RegisterAll(registry, _dispatcher);
             Z3MepEditTools.RegisterAll(registry, _dispatcher);
+            Z4SheetTools.RegisterAll(registry, _dispatcher);
+            Z4AnnotationTools.RegisterAll(registry, _dispatcher);
+            Z4ScheduleExportTools.RegisterAll(registry, _dispatcher);
 
             var resources = new ResourceRegistry();
             Z1Resources.RegisterAll(resources, _dispatcher);

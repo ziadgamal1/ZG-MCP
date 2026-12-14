@@ -18,7 +18,7 @@ ZG MCP **never** pretends to talk to Revit when Revit is closed.
 - **`src/ZG.Mcp.Shim`** (`net8.0`, `zg-mcp.exe`): stdio ↔ localhost HTTP proxy with live session discovery (`--revit 2024`, `--pid <N>`).
 - **Single-source version**: defined once in `Directory.Build.props` (`ZgMcpVersion`) and surfaced in the ZG MCP window title, `revit_status`, MCP `serverInfo`, and the Windows installer filename.
 
-## Tools (Z0 Core + Z1 Views + Z2 Arch/Struct + Z3 MEP)
+## Tools (Z0 Core + Z1 Views + Z2 Arch/Struct + Z3 MEP + Z4 Documentation — 54 Tools)
 
 | Tool | Permission | Description |
 |---|---|---|
@@ -66,13 +66,23 @@ ZG MCP **never** pretends to talk to Revit when Revit is closed.
 | `route_between` | Model | Plan and build a clash-checked 3-leg orthogonal route (XY-first or Z-first) between two open connectors (`dry_run`) |
 | `insulate` | Model | Apply or remove pipe/duct insulation by ids or system name (`dry_run`) |
 | `place_supports` | Model | Place generic point-based MEP hangers/supports along pipe/duct runs with size-based spacing and fitting exclusions (`dry_run`) |
+| `create_sheets` | Document | Create drawing sheets with unique numbers, names, and title block types (`dry_run`) |
+| `place_views_on_sheet` | Document | Place views on a sheet at explicit mm coordinates or auto shelf-packed inside title block usable area (`dry_run`) |
+| `list_sheets` | Read Only | List sheets with number, name, title block, viewport count, and current revision (paginated) |
+| `tag_elements` | Document | Tag elements by ids or category with optional leader, overlap-avoiding nudging, and skip-already-tagged (`dry_run`) |
+| `dimension_elements` | Document | Create continuous dimension strings across grids, wall faces/centerlines, or family centers (`dry_run`) |
+| `create_text_note` | Document | Place text note annotations in a view at [x,y,z] mm (`dry_run`) |
+| `revision_cloud` | Document | Create revision cloud polygons linked to existing or newly created ISO 19650 revisions (`dry_run`) |
+| `create_schedule` | Document | Create category schedules with fields, filters, and sorting/grouping (`dry_run`) |
+| `export_schedule_csv` | Read Only | Export schedule data as paginated CSV text or UTF-8 CSV file |
+| `export` | Document | Export sheets/views to PDF, DWG, IFC, or NWC with validated ISO 19650-2 container names (`dry_run`) |
 
 ### MCP Resources
 
 - `revit://model/summary` (`application/json`) — active model summary
 - `revit://view/active` (`application/json`) — active view name, type, level, scale, crop box, and plan view range
 - `revit://mep/systems` (`application/json`) — Piping, Mechanical (HVAC), and Electrical system types with counts
-- `revit://standards` (`text/plain`) — office BIM standards (placeholder until Z5)
+- `revit://standards` (`application/json`) — ISO 19650-2 (UK National Annex) container naming rules, code lists, and CDE states (`standards/iso19650.json`, overridable in `%LOCALAPPDATA%\ZG-MCP\standards\iso19650.json`)
 
 ## Install (Revit 2022–2027)
 
@@ -81,10 +91,10 @@ ZG MCP **never** pretends to talk to Revit when Revit is closed.
 Build or download `ZG-MCP-Setup-<version>.exe` (built into `deploy/installer/output/`):
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\deploy\build-installer.ps1 -Version 0.5.0
+powershell -NoProfile -ExecutionPolicy Bypass -File .\deploy\build-installer.ps1 -Version 1.0.0
 ```
 
-Run `ZG-MCP-Setup-0.5.0.exe` (with Revit closed):
+Run `ZG-MCP-Setup-1.0.0.exe` (with Revit closed):
 - Displays the MIT license.
 - Pre-ticks every Revit year (2022–2027) detected in `%APPDATA%\Autodesk\Revit\Addins\<year>`.
 - Optional final page pre-ticks detected AI apps (Claude Desktop, Claude Code, Antigravity, Gemini CLI, Cursor, Windsurf, VS Code, OpenAI Codex, Hermes) to connect `zg-revit` automatically with backups.

@@ -1,0 +1,93 @@
+{
+  "standard": "ISO 19650-2 (UK National Annex)",
+  "version": "1.0",
+  "scope_note": "ISO 19650 governs information container (file/deliverable) naming, status/revision metadata, and Common Data Environment (CDE) workflow processes — NOT internal Revit view names or Revit family names.",
+  "naming_pattern": "Project-Originator-Volume-Level-Type-Role-Number[_Status_Revision]",
+  "fields": {
+    "project": {
+      "description": "Unique project identifier (2-6 alphanumeric uppercase characters).",
+      "pattern": "^[A-Z0-9]{2,6}$",
+      "example": "PRJ1"
+    },
+    "originator": {
+      "description": "Organization / author code (3-6 alphanumeric uppercase characters).",
+      "pattern": "^[A-Z0-9]{3,6}$",
+      "example": "ZGM"
+    },
+    "volume": {
+      "description": "Functional breakdown / spatial volume or system code (2 characters; 'ZZ' = all volumes, 'XX' = no volume applicable).",
+      "pattern": "^[A-Z0-9]{2}$",
+      "special_codes": ["XX", "ZZ"],
+      "example": "ZZ"
+    },
+    "level": {
+      "description": "Spatial breakdown / level or location code (2 characters; 'ZZ' = multiple levels, 'XX' = no level applicable, '00' = ground, '01'..'99' = floors, 'B1'..'B9' = basements, 'M1'..'M9' = mezzanines, 'RF' = roof).",
+      "pattern": "^(XX|ZZ|GF|RF|[0-9]{2}|B[1-9]|M[1-9])$",
+      "special_codes": ["XX", "ZZ", "GF", "RF"],
+      "example": "01"
+    },
+    "type": {
+      "description": "Information container form / document type code (ISO 19650-2 UK NA).",
+      "allowed": [
+        "AF", "BQ", "CA", "CM", "CO", "CP", "CR", "DB", "DR", "FN",
+        "HS", "IE", "M2", "M3", "MI", "MR", "MS", "PP", "PR", "RD",
+        "RI", "RP", "SA", "SH", "SN", "SP", "SU", "VS"
+      ],
+      "common_meanings": {
+        "DR": "2D Drawing",
+        "M2": "2D Model File",
+        "M3": "3D Model File",
+        "SH": "Schedule",
+        "SP": "Specification",
+        "CR": "Clash Rendition",
+        "RP": "Report"
+      },
+      "example": "DR"
+    },
+    "role": {
+      "description": "Discipline / authoring role code (ISO 19650-2 UK NA).",
+      "allowed": [
+        "A", "B", "C", "D", "E", "F", "G", "H", "I", "K",
+        "L", "M", "P", "Q", "S", "T", "W", "X", "Y", "Z"
+      ],
+      "common_meanings": {
+        "A": "Architect",
+        "C": "Civil Engineer",
+        "E": "Electrical Engineer",
+        "F": "Fire / Facilities Engineer",
+        "M": "Mechanical Engineer",
+        "P": "Public Health / Plumbing Engineer",
+        "S": "Structural Engineer",
+        "Z": "General (non-disciplinary)"
+      },
+      "example": "M"
+    },
+    "number": {
+      "description": "Sequential container number (4-6 digits).",
+      "pattern": "^[0-9]{4,6}$",
+      "example": "0001"
+    }
+  },
+  "cde_states": {
+    "WIP": {
+      "status_codes": ["S0"],
+      "revision_pattern": "^P[0-9]{2}\\.[0-9]{2}$",
+      "description": "Work in Progress — internal authoring only (e.g. S0, P01.01)."
+    },
+    "Shared": {
+      "status_codes": ["S1", "S2", "S3", "S4", "S6", "S7"],
+      "revision_pattern": "^P[0-9]{2}$",
+      "description": "Shared for coordination, information, review/comment, or stage approval (e.g. S1..S4, P01)."
+    },
+    "Published": {
+      "status_codes": ["A1", "A2", "A3", "A4", "A5", "A6", "A7", "B1", "B2", "B3", "B4", "B5", "B6", "B7"],
+      "revision_pattern": "^C[0-9]{2}$",
+      "description": "Authorised and accepted contractual deliverable (e.g. A1, C01)."
+    },
+    "Archived": {
+      "status_codes": ["CR"],
+      "revision_pattern": "^C[0-9]{2}$",
+      "description": "As-constructed record / historical archive (e.g. CR, C01)."
+    }
+  }
+}
