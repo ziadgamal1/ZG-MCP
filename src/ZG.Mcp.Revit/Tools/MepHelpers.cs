@@ -1,0 +1,402 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using Autodesk.Revit.DB;
+using Autodesk.Revit.DB.Electrical;
+using Autodesk.Revit.DB.Mechanical;
+using Autodesk.Revit.DB.Plumbing;
+using Newtonsoft.Json.Linq;
+using ZG.Mcp.Core;
+using ZG.Mcp.Revit.Compat;
+
+namespace ZG.Mcp.Revit.Tools
+{
+    internal static class MepHelpers
+    {
+        public static ConnectorManager GetConnectorManager(Element el)
+        {
+            if (el is MEPCurve curve) return curve.ConnectorManager;
+            if (el is FamilyInstance fi) return fi.MEPModel?.ConnectorManager;
+            return null;
+        }
+
+        public static List<Connector> GetConnectors(Element el)
+        {
+            var list = new List<Connector>();
+            ConnectorManager cm = GetConnectorManager(el);
+            if (cm == null) return list;
+            foreach (Connector c in cm.Connectors)
+            {
+                if (c != null) list.Add(c);
+            }
+            return list;
+        }
+
+        public static Connector FindClosestConnector(Element el, XYZ targetFeet, bool openOnly = false)
+        {
+            Connector best = null;
+            double bestDist = double.MaxValue;
+            foreach (Connector c in GetConnectors(el))
+            {
+                if (openOnly && c.IsConnected) continue;
+                double d = c.Origin.DistanceTo(targetFeet);
+                if (d < bestDist)
+                {
+                    bestDist = d;
+                    best = c;
+                }
+            }
+            return best;
+        }
+
+        public static Connector ResolveOpenConnector(Element el, int? connectorId, XYZ nearPointFeet, out string error)
+        {
+            error = null;
+            List<Connector> all = GetConnectors(el);
+            if (all.Count == 0)
+            {
+                error = $"Element {RevitCompat.GetIdValue(el.Id)} has no MEP connectors.";
+                return null;
+            }
+
+            if (connectorId.HasValue)
+            {
+                Connector match = all.FirstOrDefault(c => c.Id == connectorId.Value);
+                if (match == null)
+                {
+                    string ids = string.Join(", ", all.Select(c => c.Id));
+                    error = $"Connector {connectorId.Value} not found on element {RevitCompat.GetIdValue(el.Id)} (available: {ids}).";
+                    return null;
+                }
+                if (match.IsConnected)
+                {
+                    error = $"Connector {connectorId.Value} on element {RevitCompat.GetIdValue(el.Id)} is already connected.";
+                    return null;
+                }
+                return match;
+            }
+
+            var open = all.Where(c => !c.IsConnected).ToList();
+            if (open.Count == 0)
+            {
+                error = $"Element {RevitCompat.GetIdValue(el.Id)} has no open (unconnected) connectors.";
+                return null;
+            }
+
+            if (nearPointFeet == null)
+                return open[0];
+
+            return open.OrderBy(c => c.Origin.DistanceTo(nearPointFeet)).First();
+        }
+
+        public static bool TryResolveSizeArgs(JObject args, bool allowRect, bool requireSize, out MepSizeSpec size, out ToolResult error)
+        {
+            size = null;
+            error = null;
+
+            string sizeStr = args?["size"]?.Value<string>();
+            if (!string.IsNullOrWhiteSpace(sizeStr))
+            {
+                if (!MepMath.TryParseSize(sizeStr, out size, out string parseErr))
+                {
+                    error = ToolResult.Error("INVALID_PARAMS", parseErr, "Pass size such as 'Ø100', 'DN50', or '300x200'.");
+                    return false;
+                }
+                if (!allowRect && size.Shape == MepShapeKind.Rectangular)
+                {
+                    error = ToolResult.Error("INVALID_PARAMS", $"Rectangular size '{sizeStr}' is not valid for a round element.", "Pass a diameter such as 'Ø100' or diameterMm: 100.");
+                    return false;
+                }
+                return true;
+            }
+
+            double? dia = args?["diameterMm"]?.Value<double?>();
+            double? w = args?["widthMm"]?.Value<double?>();
+            double? h = args?["heightMm"]?.Value<double?>();
+
+            if (dia.HasValue)
+            {
+                if (dia.Value <= 1.0)
+                {
+                    error = ToolResult.Error("INVALID_PARAMS", "diameterMm must be > 1 mm.", "Pass a positive nominal diameter in mm.");
+                    return false;
+                }
+                size = new MepSizeSpec { Shape = MepShapeKind.Round, DiameterMm = dia.Value };
+                return true;
+            }
+
+            if (w.HasValue || h.HasValue)
+            {
+                if (!allowRect)
+                {
+                    error = ToolResult.Error("INVALID_PARAMS", "widthMm/heightMm are only valid for rectangular ducts or cable trays.", "Use diameterMm instead.");
+                    return false;
+                }
+                if (!w.HasValue || !h.HasValue || w.Value <= 1.0 || h.Value <= 1.0)
+                {
+                    error = ToolResult.Error("INVALID_PARAMS", "Both widthMm and heightMm (> 1 mm) are required for rectangular size.", "Pass e.g. widthMm: 300, heightMm: 200.");
+                    return false;
+                }
+                size = new MepSizeSpec { Shape = MepShapeKind.Rectangular, WidthMm = w.Value, HeightMm = h.Value };
+                return true;
+            }
+
+            if (requireSize)
+            {
+                error = ToolResult.Error("INVALID_PARAMS", "Provide 'size' (e.g. 'Ø100' or '300x200') or diameterMm / widthMm+heightMm.", "Specify the target MEP size in mm.");
+                return false;
+            }
+
+            return true;
+        }
+
+        public static void ApplyCurveSize(MEPCurve curve, MepSizeSpec size)
+        {
+            if (curve == null || size == null) return;
+
+            if (curve is Pipe)
+            {
+                SetDoubleParam(curve, BuiltInParameter.RBS_PIPE_DIAMETER_PARAM, UnitConverter.MmToFeet(size.NominalMaxDimensionMm));
+            }
+            else if (curve is Conduit)
+            {
+                SetDoubleParam(curve, BuiltInParameter.RBS_CONDUIT_DIAMETER_PARAM, UnitConverter.MmToFeet(size.NominalMaxDimensionMm));
+            }
+            else if (curve is CableTray)
+            {
+                double w = size.Shape == MepShapeKind.Rectangular ? size.WidthMm : size.DiameterMm;
+                double h = size.Shape == MepShapeKind.Rectangular ? size.HeightMm : Math.Max(50.0, size.DiameterMm * 0.5);
+                SetDoubleParam(curve, BuiltInParameter.RBS_CABLETRAY_WIDTH_PARAM, UnitConverter.MmToFeet(w));
+                SetDoubleParam(curve, BuiltInParameter.RBS_CABLETRAY_HEIGHT_PARAM, UnitConverter.MmToFeet(h));
+            }
+            else if (curve is Duct)
+            {
+                if (size.Shape == MepShapeKind.Round)
+                {
+                    SetDoubleParam(curve, BuiltInParameter.RBS_CURVE_DIAMETER_PARAM, UnitConverter.MmToFeet(size.DiameterMm));
+                }
+                else
+                {
+                    SetDoubleParam(curve, BuiltInParameter.RBS_CURVE_WIDTH_PARAM, UnitConverter.MmToFeet(size.WidthMm));
+                    SetDoubleParam(curve, BuiltInParameter.RBS_CURVE_HEIGHT_PARAM, UnitConverter.MmToFeet(size.HeightMm));
+                }
+            }
+        }
+
+        public static double GetCurveNominalSizeMm(MEPCurve curve)
+        {
+            if (curve is Pipe)
+            {
+                Parameter p = curve.get_Parameter(BuiltInParameter.RBS_PIPE_DIAMETER_PARAM);
+                if (p != null && p.HasValue) return UnitConverter.FeetToMm(p.AsDouble(), 1);
+            }
+            else if (curve is Duct)
+            {
+                Parameter d = curve.get_Parameter(BuiltInParameter.RBS_CURVE_DIAMETER_PARAM);
+                if (d != null && d.HasValue && d.AsDouble() > 0) return UnitConverter.FeetToMm(d.AsDouble(), 1);
+                Parameter w = curve.get_Parameter(BuiltInParameter.RBS_CURVE_WIDTH_PARAM);
+                Parameter h = curve.get_Parameter(BuiltInParameter.RBS_CURVE_HEIGHT_PARAM);
+                double maxFt = Math.Max(w?.AsDouble() ?? 0.0, h?.AsDouble() ?? 0.0);
+                if (maxFt > 0) return UnitConverter.FeetToMm(maxFt, 1);
+            }
+            else if (curve is CableTray)
+            {
+                Parameter w = curve.get_Parameter(BuiltInParameter.RBS_CABLETRAY_WIDTH_PARAM);
+                if (w != null && w.HasValue) return UnitConverter.FeetToMm(w.AsDouble(), 1);
+            }
+            else if (curve is Conduit)
+            {
+                Parameter d = curve.get_Parameter(BuiltInParameter.RBS_CONDUIT_DIAMETER_PARAM);
+                if (d != null && d.HasValue) return UnitConverter.FeetToMm(d.AsDouble(), 1);
+            }
+            return 100.0;
+        }
+
+        public static bool TryInsertElbowAtBend(
+            Document doc,
+            MEPCurve seg1,
+            MEPCurve seg2,
+            XYZ vertexFeet,
+            double turnAngleDeg,
+            out FamilyInstance elbow,
+            out ToolResult error)
+        {
+            elbow = null;
+            error = null;
+
+            Connector c1 = FindClosestConnector(seg1, vertexFeet, openOnly: true);
+            Connector c2 = FindClosestConnector(seg2, vertexFeet, openOnly: true);
+            if (c1 == null || c2 == null)
+            {
+                error = ToolResult.Error(
+                    "NO_FITTING",
+                    $"Could not locate open connectors at bend ({turnAngleDeg} deg).",
+                    "Verify the route legs do not overlap or collapse.");
+                return false;
+            }
+
+            try
+            {
+                elbow = doc.Create.NewElbowFitting(c1, c2);
+                if (elbow == null)
+                {
+                    error = ToolResult.Error(
+                        "NO_FITTING",
+                        $"Revit returned null when creating elbow fitting at {turnAngleDeg} deg bend.",
+                        "Configure an elbow family for this size and angle in the type's Routing Preferences.");
+                    return false;
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = ToolResult.Error(
+                    "NO_FITTING",
+                    $"Cannot create elbow at {turnAngleDeg} deg bend: {ex.Message}",
+                    "Check the pipe/duct/tray/conduit type's Routing Preferences (elbow family and size range) or adjust the bend angle.");
+                return false;
+            }
+        }
+
+        public static List<Element> WalkConnectedElements(
+            Document doc,
+            Element startEl,
+            int maxDepth,
+            out List<long> branchIds,
+            out List<JObject> openEnds)
+        {
+            branchIds = new List<long>();
+            openEnds = new List<JObject>();
+
+            var visited = new HashSet<long>();
+            var ordered = new List<Element>();
+            var queue = new Queue<(Element El, int Depth)>();
+
+            long startId = RevitCompat.GetIdValue(startEl.Id);
+            visited.Add(startId);
+            queue.Enqueue((startEl, 0));
+
+            while (queue.Count > 0)
+            {
+                var (curr, depth) = queue.Dequeue();
+                ordered.Add(curr);
+                long currId = RevitCompat.GetIdValue(curr.Id);
+
+                List<Connector> conns = GetConnectors(curr);
+                int connectedNeighbors = 0;
+
+                foreach (Connector c in conns)
+                {
+                    if (!c.IsConnected)
+                    {
+                        openEnds.Add(FormatConnectorJson(curr, c));
+                        continue;
+                    }
+
+                    bool hasOther = false;
+                    foreach (Connector other in c.AllRefs)
+                    {
+                        if (other?.Owner == null) continue;
+                        long otherId = RevitCompat.GetIdValue(other.Owner.Id);
+                        if (otherId == currId) continue;
+                        // Skip MEPSystem logical owners
+                        if (other.Owner is MEPSystem) continue;
+
+                        hasOther = true;
+                        if (depth < maxDepth && visited.Add(otherId))
+                        {
+                            queue.Enqueue((other.Owner, depth + 1));
+                        }
+                    }
+
+                    if (hasOther) connectedNeighbors++;
+                }
+
+                if (connectedNeighbors >= 3)
+                {
+                    branchIds.Add(currId);
+                }
+            }
+
+            return ordered;
+        }
+
+        public static JObject FormatConnectorJson(Element owner, Connector c)
+        {
+            string sizeMm = null;
+            try
+            {
+                switch (c.Shape)
+                {
+                    case ConnectorProfileType.Round:
+                        sizeMm = $"Ø{UnitConverter.FeetToMm(c.Radius * 2.0, 1)}";
+                        break;
+                    case ConnectorProfileType.Rectangular:
+                    case ConnectorProfileType.Oval:
+                        sizeMm = $"{UnitConverter.FeetToMm(c.Width, 1)}x{UnitConverter.FeetToMm(c.Height, 1)}";
+                        break;
+                }
+            }
+            catch { }
+
+            XYZ dir = null;
+            try { dir = c.CoordinateSystem?.BasisZ; } catch { }
+
+            return new JObject
+            {
+                ["elementId"] = RevitCompat.GetIdValue(owner.Id),
+                ["category"] = owner.Category?.Name,
+                ["name"] = owner.Name,
+                ["connectorId"] = c.Id,
+                ["domain"] = c.Domain.ToString(),
+                ["shape"] = c.Shape.ToString(),
+                ["sizeMm"] = sizeMm,
+                ["pointMm"] = new JArray(UnitConverter.PointFeetToMm(c.Origin.X, c.Origin.Y, c.Origin.Z)),
+                ["direction"] = dir != null
+                    ? new JArray(Math.Round(dir.X, 3), Math.Round(dir.Y, 3), Math.Round(dir.Z, 3))
+                    : null
+            };
+        }
+
+        public static string GetMepSystemName(Element el)
+        {
+            if (el is MEPCurve curve && curve.MEPSystem != null)
+                return curve.MEPSystem.Name;
+
+            Parameter sysParam = el.get_Parameter(BuiltInParameter.RBS_SYSTEM_NAME_PARAM);
+            if (sysParam != null && sysParam.HasValue)
+                return sysParam.AsString();
+
+            return null;
+        }
+
+        public static bool ConnectorsMatchSizeAndShape(Connector a, Connector b)
+        {
+            if (a.Shape != b.Shape) return false;
+            try
+            {
+                if (a.Shape == ConnectorProfileType.Round)
+                    return Math.Abs(a.Radius - b.Radius) < 1e-4;
+                if (a.Shape == ConnectorProfileType.Rectangular || a.Shape == ConnectorProfileType.Oval)
+                    return Math.Abs(a.Width - b.Width) < 1e-4 && Math.Abs(a.Height - b.Height) < 1e-4;
+            }
+            catch { }
+            return true;
+        }
+
+        public static bool SetDoubleParam(Element el, BuiltInParameter bip, double val)
+        {
+            Parameter p = el.get_Parameter(bip);
+            if (p == null || p.IsReadOnly) return false;
+            p.Set(val);
+            return true;
+        }
+
+        public static List<Vec3Mm> ApplyOptionalLevelOffset(List<Vec3Mm> points, Level level, double? offsetMm)
+        {
+            if (!offsetMm.HasValue) return points;
+            double targetZMm = UnitConverter.FeetToMm(level.Elevation, 4) + offsetMm.Value;
+            return points.Select(p => new Vec3Mm(p.X, p.Y, targetZMm)).ToList();
+        }
+    }
+}

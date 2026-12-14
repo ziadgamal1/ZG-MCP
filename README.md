@@ -18,7 +18,7 @@ ZG MCP **never** pretends to talk to Revit when Revit is closed.
 - **`src/ZG.Mcp.Shim`** (`net8.0`, `zg-mcp.exe`): stdio ↔ localhost HTTP proxy with live session discovery (`--revit 2024`, `--pid <N>`).
 - **Single-source version**: defined once in `Directory.Build.props` (`ZgMcpVersion`) and surfaced in the ZG MCP window title, `revit_status`, MCP `serverInfo`, and the Windows installer filename.
 
-## Tools (Z0 Core + Z1 Views + Z2 Arch/Struct)
+## Tools (Z0 Core + Z1 Views + Z2 Arch/Struct + Z3 MEP)
 
 | Tool | Permission | Description |
 |---|---|---|
@@ -51,11 +51,27 @@ ZG MCP **never** pretends to talk to Revit when Revit is closed.
 | `change_type` | Model | Change element family type by `'Family: Type'` name or id (`dry_run`) |
 | `join_or_cut` | Model | Join, unjoin, switch join order, cut, or uncut geometry pairs (`dry_run`) |
 | `delete_elements` | Full | Delete elements (`dry_run` defaults to `true`; previews cascaded dependent elements before deleting) |
+| `create_pipes` | Model | Create pipe polyline routes with automatic Routing Preferences elbows and optional slope (‰ or %) (`dry_run`) |
+| `create_ducts` | Model | Create round/rectangular duct polyline routes with automatic elbows (`dry_run`) |
+| `create_cable_trays` | Model | Create cable tray polyline routes with automatic elbows (`dry_run`) |
+| `create_conduits` | Model | Create conduit polyline routes with automatic elbows (`dry_run`) |
+| `connect_elements` | Model | Connect MEP connectors via auto/direct/union/transition/elbow/tee (`dry_run`) |
+| `disconnect` | Model | Disconnect connectors between two MEP elements or all connectors on one element (`dry_run`) |
+| `place_mep_equipment` | Model | Place mechanical/electrical equipment with optional pipe/duct auto-connect (`dry_run`) |
+| `place_fixtures` | Model | Place plumbing/lighting/sprinkler fixtures with optional host face and connect (`dry_run`) |
+| `place_terminals` | Model | Place air terminals (diffusers/grilles) with optional ceiling face host and duct connect (`dry_run`) |
+| `size_and_slope` | Model | Resize MEP segments/runs and apply pipe slopes keeping start fixed (`dry_run`) |
+| `trace_system` | Read Only | Walk connected MEP connectors returning elements, branches, open ends, and system name (paginated) |
+| `disconnected_ends` | Read Only | Find open MEP connectors by view/level/system/all and category (paginated) |
+| `route_between` | Model | Plan and build a clash-checked 3-leg orthogonal route (XY-first or Z-first) between two open connectors (`dry_run`) |
+| `insulate` | Model | Apply or remove pipe/duct insulation by ids or system name (`dry_run`) |
+| `place_supports` | Model | Place generic point-based MEP hangers/supports along pipe/duct runs with size-based spacing and fitting exclusions (`dry_run`) |
 
 ### MCP Resources
 
 - `revit://model/summary` (`application/json`) — active model summary
 - `revit://view/active` (`application/json`) — active view name, type, level, scale, crop box, and plan view range
+- `revit://mep/systems` (`application/json`) — Piping, Mechanical (HVAC), and Electrical system types with counts
 - `revit://standards` (`text/plain`) — office BIM standards (placeholder until Z5)
 
 ## Install (Revit 2022–2027)
@@ -65,10 +81,10 @@ ZG MCP **never** pretends to talk to Revit when Revit is closed.
 Build or download `ZG-MCP-Setup-<version>.exe` (built into `deploy/installer/output/`):
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\deploy\build-installer.ps1 -Version 0.4.0
+powershell -NoProfile -ExecutionPolicy Bypass -File .\deploy\build-installer.ps1 -Version 0.5.0
 ```
 
-Run `ZG-MCP-Setup-0.4.0.exe` (with Revit closed):
+Run `ZG-MCP-Setup-0.5.0.exe` (with Revit closed):
 - Displays the MIT license.
 - Pre-ticks every Revit year (2022–2027) detected in `%APPDATA%\Autodesk\Revit\Addins\<year>`.
 - Optional final page pre-ticks detected AI apps (Claude Desktop, Claude Code, Antigravity, Gemini CLI, Cursor, Windsurf, VS Code, OpenAI Codex, Hermes) to connect `zg-revit` automatically with backups.

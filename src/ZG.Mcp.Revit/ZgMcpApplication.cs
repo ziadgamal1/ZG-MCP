@@ -63,9 +63,12 @@ namespace ZG.Mcp.Revit
             Z1ViewTools.RegisterAll(registry, _dispatcher);
             Z2CreateTools.RegisterAll(registry, _dispatcher);
             Z2ModifyTools.RegisterAll(registry, _dispatcher);
+            Z3MepCreateTools.RegisterAll(registry, _dispatcher);
+            Z3MepEditTools.RegisterAll(registry, _dispatcher);
 
             var resources = new ResourceRegistry();
             Z1Resources.RegisterAll(resources, _dispatcher);
+            Z3MepAnalysisTools.RegisterAll(registry, resources, _dispatcher);
 
             _mcpServer = new McpServer(
                 registry,
