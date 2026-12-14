@@ -1,0 +1,293 @@
+using System;
+using System.Diagnostics;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
+
+namespace ZG.Mcp.Core
+{
+    public sealed class McpServerOptions
+    {
+        public string ServerName { get; set; } = "zg-mcp";
+        public string ServerVersion { get; set; } = "0.1.0";
+        public int MaxResultBytes { get; set; } = ResultSizer.DefaultMaxBytes;
+    }
+
+    public sealed class McpServer
+    {
+        public static readonly string[] SupportedProtocolVersions =
+        {
+            "2025-06-18",
+            "2025-03-26"
+        };
+
+        private readonly ToolRegistry _registry;
+        private readonly Func<PermissionProfile> _getPermissionProfile;
+        private readonly AuditJournal _journal;
+        private readonly Action<AuditEntry> _onCallCompleted;
+        private readonly McpServerOptions _options;
+
+        private string _lastClientName = "unknown";
+
+        public McpServer(
+            ToolRegistry registry,
+            Func<PermissionProfile> getPermissionProfile,
+            AuditJournal journal = null,
+            Action<AuditEntry> onCallCompleted = null,
+            McpServerOptions options = null)
+        {
+            _registry = registry ?? throw new ArgumentNullException(nameof(registry));
+            _getPermissionProfile = getPermissionProfile ?? (() => PermissionProfile.ReadOnly);
+            _journal = journal;
+            _onCallCompleted = onCallCompleted;
+            _options = options ?? new McpServerOptions();
+        }
+
+        /// <summary>
+        /// Handles one JSON-RPC 2.0 message. Returns serialized JSON response, or null for notifications.
+        /// </summary>
+        public async Task<string> HandleJsonAsync(
+            string rawJson,
+            string clientHint = null,
+            CancellationToken cancellationToken = default)
+        {
+            if (string.IsNullOrWhiteSpace(rawJson))
+            {
+                return SerializeError(null, -32700, "Parse error: empty message.");
+            }
+
+            JToken parsed;
+            try
+            {
+                parsed = JToken.Parse(rawJson);
+            }
+            catch (JsonException ex)
+            {
+                return SerializeError(null, -32700, "Parse error: " + ex.Message);
+            }
+
+            if (!(parsed is JObject req))
+            {
+                return SerializeError(null, -32600, "Invalid Request: expected a JSON object.");
+            }
+
+            JObject response = await HandleRequestObjectAsync(req, clientHint, cancellationToken).ConfigureAwait(false);
+            return response?.ToString(Formatting.None);
+        }
+
+        public async Task<JObject> HandleRequestObjectAsync(
+            JObject req,
+            string clientHint = null,
+            CancellationToken cancellationToken = default)
+        {
+            bool hasId = req.TryGetValue("id", out JToken idToken);
+            string jsonrpc = req["jsonrpc"]?.Type == JTokenType.String ? (string)req["jsonrpc"] : null;
+            string method = req["method"]?.Type == JTokenType.String ? (string)req["method"] : null;
+
+            if (jsonrpc != "2.0" || string.IsNullOrWhiteSpace(method))
+            {
+                return CreateErrorObject(hasId ? idToken : null, -32600, "Invalid Request: missing jsonrpc '2.0' or method.");
+            }
+
+            bool isNotification = !hasId || method.StartsWith("notifications/", StringComparison.Ordinal);
+
+            switch (method)
+            {
+                case "notifications/initialized":
+                case "notifications/cancelled":
+                    return null;
+
+                case "initialize":
+                {
+                    JObject p = req["params"] as JObject;
+                    if (req["params"] != null && p == null)
+                        return isNotification ? null : CreateErrorObject(idToken, -32602, "Invalid params: expected object.");
+
+                    string requestedVersion = p?["protocolVersion"]?.Type == JTokenType.String
+                        ? (string)p["protocolVersion"]
+                        : null;
+
+                    string negotiated = SupportedProtocolVersions.Contains(requestedVersion, StringComparer.Ordinal)
+                        ? requestedVersion
+                        : SupportedProtocolVersions[0];
+
+                    string clientInfoName = p?["clientInfo"]?["name"]?.Type == JTokenType.String
+                        ? (string)p["clientInfo"]["name"]
+                        : null;
+                    if (!string.IsNullOrWhiteSpace(clientInfoName))
+                        _lastClientName = clientInfoName;
+
+                    var result = new JObject
+                    {
+                        ["protocolVersion"] = negotiated,
+                        ["capabilities"] = new JObject
+                        {
+                            ["tools"] = new JObject { ["listChanged"] = false },
+                            ["resources"] = new JObject(),
+                            ["prompts"] = new JObject()
+                        },
+                        ["serverInfo"] = new JObject
+                        {
+                            ["name"] = _options.ServerName,
+                            ["version"] = _options.ServerVersion
+                        }
+                    };
+                    return isNotification ? null : CreateResultObject(idToken, result);
+                }
+
+                case "ping":
+                    return isNotification ? null : CreateResultObject(idToken, new JObject());
+
+                case "tools/list":
+                    return isNotification ? null : CreateResultObject(idToken, new JObject
+                    {
+                        ["tools"] = _registry.ToMcpToolList()
+                    });
+
+                case "resources/list":
+                    return isNotification ? null : CreateResultObject(idToken, new JObject
+                    {
+                        ["resources"] = new JArray()
+                    });
+
+                case "prompts/list":
+                    return isNotification ? null : CreateResultObject(idToken, new JObject
+                    {
+                        ["prompts"] = new JArray()
+                    });
+
+                case "tools/call":
+                    return await HandleToolCallAsync(idToken, isNotification, req["params"], clientHint, cancellationToken)
+                        .ConfigureAwait(false);
+
+                default:
+                    if (isNotification)
+                        return null;
+                    return CreateErrorObject(idToken, -32601, $"Method not found: '{method}'.");
+            }
+        }
+
+        private async Task<JObject> HandleToolCallAsync(
+            JToken idToken,
+            bool isNotification,
+            JToken paramsToken,
+            string clientHint,
+            CancellationToken cancellationToken)
+        {
+            if (!(paramsToken is JObject paramsObj))
+                return isNotification ? null : CreateErrorObject(idToken, -32602, "Invalid params: tools/call requires an object.");
+
+            if (paramsObj["name"]?.Type != JTokenType.String || string.IsNullOrWhiteSpace((string)paramsObj["name"]))
+                return isNotification ? null : CreateErrorObject(idToken, -32602, "Invalid params: 'name' must be a non-empty string.");
+
+            string toolName = (string)paramsObj["name"];
+            JObject arguments;
+            if (paramsObj["arguments"] == null || paramsObj["arguments"].Type == JTokenType.Null)
+            {
+                arguments = new JObject();
+            }
+            else if (paramsObj["arguments"] is JObject argObj)
+            {
+                arguments = argObj;
+            }
+            else
+            {
+                return isNotification ? null : CreateErrorObject(idToken, -32602, "Invalid params: 'arguments' must be a JSON object.");
+            }
+
+            string effectiveClient = !string.IsNullOrWhiteSpace(clientHint) ? clientHint : _lastClientName;
+            var sw = Stopwatch.StartNew();
+            ToolResult result;
+
+            if (!_registry.TryGet(toolName, out ToolDefinition tool))
+            {
+                string available = string.Join(", ", _registry.GetAll().Select(t => t.Name));
+                result = ToolResult.Error(
+                    "UNKNOWN_TOOL",
+                    $"Unknown tool '{toolName}'.",
+                    $"Call tools/list or use one of: {available}.");
+            }
+            else
+            {
+                PermissionProfile activeProfile = _getPermissionProfile();
+                if (!PermissionProfiles.IsAllowed(activeProfile, tool.RequiredPermission))
+                {
+                    result = ToolResult.Error(
+                        "PERMISSION_DENIED",
+                        $"Tool '{tool.Name}' requires '{PermissionProfiles.ToDisplayName(tool.RequiredPermission)}' permission, but Revit is set to '{PermissionProfiles.ToDisplayName(activeProfile)}'.",
+                        $"In Revit, switch ZG tab -> MCP -> Permission to '{PermissionProfiles.ToDisplayName(tool.RequiredPermission)}' or higher and retry.");
+                }
+                else
+                {
+                    var ctx = new ToolExecutionContext
+                    {
+                        ClientName = effectiveClient,
+                        ActivePermission = activeProfile,
+                        CancellationToken = cancellationToken
+                    };
+
+                    try
+                    {
+                        result = await tool.Handler(arguments, ctx).ConfigureAwait(false)
+                            ?? ToolResult.Error("TOOL_ERROR", "Tool returned null result.", "Check the Revit Activity Log.");
+                    }
+                    catch (Exception ex)
+                    {
+                        result = ToolResult.Error("TOOL_ERROR", ex.Message, "Check tool arguments or the Revit Activity Log.");
+                    }
+                }
+            }
+
+            sw.Stop();
+            var entry = new AuditEntry
+            {
+                TimestampUtc = DateTime.UtcNow.ToString("O"),
+                Client = effectiveClient,
+                Tool = toolName,
+                Ok = result.IsOk,
+                Code = result.IsOk ? null : result.Code,
+                DurationMs = sw.ElapsedMilliseconds,
+                Summary = result.IsOk ? result.Summary : result.Message
+            };
+
+            _journal?.Write(entry);
+            try { _onCallCompleted?.Invoke(entry); } catch { /* never break response on UI listener error */ }
+
+            if (isNotification)
+                return null;
+
+            return CreateResultObject(idToken, result.ToMcpCallResult(_options.MaxResultBytes));
+        }
+
+        private static JObject CreateResultObject(JToken idToken, JObject result)
+        {
+            return new JObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = idToken?.DeepClone() ?? JValue.CreateNull(),
+                ["result"] = result
+            };
+        }
+
+        private static JObject CreateErrorObject(JToken idToken, int code, string message)
+        {
+            return new JObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = idToken?.DeepClone() ?? JValue.CreateNull(),
+                ["error"] = new JObject
+                {
+                    ["code"] = code,
+                    ["message"] = message
+                }
+            };
+        }
+
+        private static string SerializeError(JToken idToken, int code, string message)
+        {
+            return CreateErrorObject(idToken, code, message).ToString(Formatting.None);
+        }
+    }
+}
