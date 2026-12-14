@@ -18,7 +18,7 @@ ZG MCP **never** pretends to talk to Revit when Revit is closed.
 - **`src/ZG.Mcp.Shim`** (`net8.0`, `zg-mcp.exe`): stdio ↔ localhost HTTP proxy with live session discovery (`--revit 2024`, `--pid <N>`).
 - **Single-source version**: defined once in `Directory.Build.props` (`ZgMcpVersion`) and surfaced in the ZG MCP window title, `revit_status`, MCP `serverInfo`, and the Windows installer filename.
 
-## Tools (Z0 Core + Z1 Views)
+## Tools (Z0 Core + Z1 Views + Z2 Arch/Struct)
 
 | Tool | Permission | Description |
 |---|---|---|
@@ -35,6 +35,22 @@ ZG MCP **never** pretends to talk to Revit when Revit is closed.
 | `set_view_properties` | Document | Update scale, detail level, discipline, visual style, phase, and phase filter (`dry_run`) |
 | `apply_view_template` | Document | Apply or clear a view template by name or id (`dry_run`) |
 | `isolate_elements` | Document | Temporarily isolate or hide elements/categories in a view, or reset (`dry_run`) |
+| `create_levels` | Model | Create levels at mm elevations, optionally creating floor plans (`dry_run`) |
+| `create_grids` | Model | Create straight or arc grid lines in mm (`dry_run`) |
+| `create_walls` | Model | Create open/closed wall polylines with type, base/top constraints or height, structural flag, location line (`dry_run`) |
+| `create_floors` | Model | Create floor slabs from closed boundary polygons with optional inner holes (`dry_run`) |
+| `create_ceilings` | Model | Create ceilings (`Ceiling.Create`, R22+) from boundary polygons + height mm (`dry_run`) |
+| `create_roofs` | Model | Create footprint roofs with flat or per-edge slopes in degrees (`dry_run`) |
+| `place_doors_windows` | Model | Place doors/windows in host walls by offset mm or point, sill height, flip hand/facing (`dry_run`) |
+| `create_rooms` | Model | Place rooms by point or automatically in all enclosed regions on a level (`dry_run`) |
+| `place_columns` | Model | Place structural or architectural columns with base/top levels, offsets, rotation (`dry_run`) |
+| `create_beams` | Model | Create structural framing beams with z justification (`dry_run`) |
+| `create_openings` | Model | Create shaft, rectangular wall, or polygon floor openings (`dry_run`) |
+| `modify_elements` | Model | Move, rotate, mirror, copy, or linearly array elements (`dry_run`) |
+| `set_parameters` | Model | Bulk-set instance or type parameters with mm/m²/m³/deg unit conversion (`dry_run`) |
+| `change_type` | Model | Change element family type by `'Family: Type'` name or id (`dry_run`) |
+| `join_or_cut` | Model | Join, unjoin, switch join order, cut, or uncut geometry pairs (`dry_run`) |
+| `delete_elements` | Full | Delete elements (`dry_run` defaults to `true`; previews cascaded dependent elements before deleting) |
 
 ### MCP Resources
 
@@ -49,10 +65,10 @@ ZG MCP **never** pretends to talk to Revit when Revit is closed.
 Build or download `ZG-MCP-Setup-<version>.exe` (built into `deploy/installer/output/`):
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\deploy\build-installer.ps1 -Version 0.3.0
+powershell -NoProfile -ExecutionPolicy Bypass -File .\deploy\build-installer.ps1 -Version 0.4.0
 ```
 
-Run `ZG-MCP-Setup-0.3.0.exe` (with Revit closed):
+Run `ZG-MCP-Setup-0.4.0.exe` (with Revit closed):
 - Displays the MIT license.
 - Pre-ticks every Revit year (2022–2027) detected in `%APPDATA%\Autodesk\Revit\Addins\<year>`.
 - Optional final page pre-ticks detected AI apps (Claude Desktop, Claude Code, Antigravity, Gemini CLI, Cursor, Windsurf, VS Code, OpenAI Codex, Hermes) to connect `zg-revit` automatically with backups.
