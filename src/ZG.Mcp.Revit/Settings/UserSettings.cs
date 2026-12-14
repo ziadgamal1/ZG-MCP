@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Text;
 using Newtonsoft.Json;
@@ -9,6 +10,9 @@ namespace ZG.Mcp.Revit.Settings
     {
         [JsonProperty("autoStart")]
         public bool AutoStart { get; set; }
+
+        [JsonProperty("familyFolders")]
+        public List<string> FamilyFolders { get; set; } = new List<string>();
 
         public static string GetFilePath()
         {
@@ -25,7 +29,9 @@ namespace ZG.Mcp.Revit.Settings
                     return new UserSettings();
 
                 string json = File.ReadAllText(path, Encoding.UTF8);
-                return JsonConvert.DeserializeObject<UserSettings>(json) ?? new UserSettings();
+                var loaded = JsonConvert.DeserializeObject<UserSettings>(json) ?? new UserSettings();
+                if (loaded.FamilyFolders == null) loaded.FamilyFolders = new List<string>();
+                return loaded;
             }
             catch
             {

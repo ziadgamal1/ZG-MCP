@@ -68,6 +68,7 @@ namespace ZG.Mcp.Revit
             Z4SheetTools.RegisterAll(registry, _dispatcher);
             Z4AnnotationTools.RegisterAll(registry, _dispatcher);
             Z4ScheduleExportTools.RegisterAll(registry, _dispatcher);
+            Z6aFamilyTools.RegisterAll(registry, _dispatcher, GetFamilyFolders);
 
             var resources = new ResourceRegistry();
             Z1Resources.RegisterAll(resources, _dispatcher);
@@ -171,6 +172,48 @@ namespace ZG.Mcp.Revit
         {
             if (_settings == null) _settings = new UserSettings();
             _settings.AutoStart = enabled;
+            _settings.Save();
+        }
+
+        public List<string> GetFamilyFolders()
+        {
+            if (_settings == null) _settings = UserSettings.Load();
+            return new List<string>(_settings.FamilyFolders ?? new List<string>());
+        }
+
+        public bool AddFamilyFolder(string folderPath, out string error)
+        {
+            error = null;
+            if (string.IsNullOrWhiteSpace(folderPath))
+            {
+                error = "Folder path cannot be empty.";
+                return false;
+            }
+            string trimmed = folderPath.Trim();
+            if (FamilyLogic.IsWholeDriveRoot(trimmed))
+            {
+                error = "Whole drive roots cannot be added as family folders. Choose a subfolder.";
+                return false;
+            }
+            if (!System.IO.Directory.Exists(trimmed))
+            {
+                error = $"Folder does not exist: '{trimmed}'.";
+                return false;
+            }
+
+            if (_settings == null) _settings = UserSettings.Load();
+            if (!_settings.FamilyFolders.Exists(f => string.Equals(f, trimmed, StringComparison.OrdinalIgnoreCase)))
+            {
+                _settings.FamilyFolders.Add(trimmed);
+                _settings.Save();
+            }
+            return true;
+        }
+
+        public void RemoveFamilyFolder(string folderPath)
+        {
+            if (_settings == null || string.IsNullOrWhiteSpace(folderPath)) return;
+            _settings.FamilyFolders.RemoveAll(f => string.Equals(f, folderPath, StringComparison.OrdinalIgnoreCase));
             _settings.Save();
         }
 

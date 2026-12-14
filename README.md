@@ -18,7 +18,7 @@ ZG MCP **never** pretends to talk to Revit when Revit is closed.
 - **`src/ZG.Mcp.Shim`** (`net8.0`, `zg-mcp.exe`): stdio ↔ localhost HTTP proxy with live session discovery (`--revit 2024`, `--pid <N>`).
 - **Single-source version**: defined once in `Directory.Build.props` (`ZgMcpVersion`) and surfaced in the ZG MCP window title, `revit_status`, MCP `serverInfo`, and the Windows installer filename.
 
-## Tools (Z0 Core + Z1 Views + Z2 Arch/Struct + Z3 MEP + Z4 Documentation — 54 Tools)
+## Tools (Z0–Z4 + Z6a Families — 61 Tools)
 
 | Tool | Permission | Description |
 |---|---|---|
@@ -76,6 +76,13 @@ ZG MCP **never** pretends to talk to Revit when Revit is closed.
 | `create_schedule` | Document | Create category schedules with fields, filters, and sorting/grouping (`dry_run`) |
 | `export_schedule_csv` | Read Only | Export schedule data as paginated CSV text or UTF-8 CSV file |
 | `export` | Document | Export sheets/views to PDF, DWG, IFC, or NWC with validated ISO 19650-2 container names (`dry_run`) |
+| `find_family_files` | Read Only | Search `.rfa` files in Revit library paths, default year libraries, and configured Family folders (max depth 6, 5000 files, 10 s; paginated) |
+| `load_family` | Model | Load `.rfa` by path or name search with overwrite mode (`IFamilyLoadOptions`), type-catalog `.txt` subset, and newer-version guard (`dry_run`) |
+| `list_loaded_families` | Read Only | List loaded families filtered by category, name, or in-place flag with types, ids, and instance counts (paginated) |
+| `place_family_instance` | Model | Generic placement for any loadable family matching `FamilyPlacementType` (level, two-level, hosted, nearest-face, line-based, view-based) (`dry_run`) |
+| `duplicate_family_type` | Model | Duplicate an existing family/element type with optional unit-aware parameter overrides (`dry_run`) |
+| `reload_family` | Model | Reload an already-loaded family from `.rfa` with `types_only` or `types_and_parameters` overwrite (`dry_run`) |
+| `purge_unused_family_types` | Full | Purge loadable family types with zero placed instances (`dry_run` defaults to `true`) |
 
 ### MCP Resources
 
@@ -91,10 +98,10 @@ ZG MCP **never** pretends to talk to Revit when Revit is closed.
 Build or download `ZG-MCP-Setup-<version>.exe` (built into `deploy/installer/output/`):
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\deploy\build-installer.ps1 -Version 1.0.0
+powershell -NoProfile -ExecutionPolicy Bypass -File .\deploy\build-installer.ps1 -Version 1.1.0
 ```
 
-Run `ZG-MCP-Setup-1.0.0.exe` (with Revit closed):
+Run `ZG-MCP-Setup-1.1.0.exe` (with Revit closed):
 - Displays the MIT license.
 - Pre-ticks every Revit year (2022–2027) detected in `%APPDATA%\Autodesk\Revit\Addins\<year>`.
 - Optional final page pre-ticks detected AI apps (Claude Desktop, Claude Code, Antigravity, Gemini CLI, Cursor, Windsurf, VS Code, OpenAI Codex, Hermes) to connect `zg-revit` automatically with backups.

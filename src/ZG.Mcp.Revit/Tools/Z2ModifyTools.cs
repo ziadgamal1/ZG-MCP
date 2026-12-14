@@ -588,7 +588,7 @@ namespace ZG.Mcp.Revit.Tools
             return txResult;
         }
 
-        private static Parameter FindParameter(Element el, string nameOrBip)
+        internal static Parameter FindParameter(Element el, string nameOrBip)
         {
             Parameter p = el.LookupParameter(nameOrBip);
             if (p != null) return p;
@@ -608,7 +608,7 @@ namespace ZG.Mcp.Revit.Tools
             return null;
         }
 
-        private static bool TrySetParameterValue(Parameter p, JToken valTok, out string error)
+        internal static bool TrySetParameterValue(Parameter p, JToken valTok, out string error)
         {
             error = null;
             try

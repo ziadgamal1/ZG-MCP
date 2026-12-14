@@ -60,6 +60,9 @@ namespace ZG.Mcp.Revit.UI
         private readonly TextBlock _connectFeedback;
         private readonly TextBlock _copyFeedback;
         private readonly TabItem _activityTab;
+        private readonly ListBox _familyFoldersList;
+        private readonly TextBox _familyFolderInput;
+        private readonly TextBlock _familyFoldersFeedback;
 
         private bool _updatingUi;
 
@@ -321,6 +324,86 @@ namespace ZG.Mcp.Revit.UI
             };
             tabs.Items.Add(_activityTab);
 
+            // === Tab 3: Family folders ===
+            var famRoot = new DockPanel { Margin = new Thickness(10) };
+
+            var famIntro = new TextBlock
+            {
+                Text = "Extra folders searched by find_family_files / load_family (saved in %LOCALAPPDATA%\\ZG-MCP\\settings.json). Whole drives are never scanned.",
+                TextWrapping = TextWrapping.Wrap,
+                Foreground = new SolidColorBrush(Color.FromRgb(71, 85, 105)),
+                FontSize = 12,
+                Margin = new Thickness(0, 0, 0, 8)
+            };
+            DockPanel.SetDock(famIntro, Dock.Top);
+            famRoot.Children.Add(famIntro);
+
+            var famInputBar = new DockPanel { Margin = new Thickness(0, 0, 0, 8) };
+            var removeFolderBtn = new Button
+            {
+                Content = "Remove",
+                Padding = new Thickness(10, 4, 10, 4),
+                Margin = new Thickness(6, 0, 0, 0)
+            };
+            removeFolderBtn.Click += OnRemoveFamilyFolderClick;
+            DockPanel.SetDock(removeFolderBtn, Dock.Right);
+            famInputBar.Children.Add(removeFolderBtn);
+
+            var addFolderBtn = new Button
+            {
+                Content = "Add",
+                Padding = new Thickness(12, 4, 12, 4),
+                Margin = new Thickness(6, 0, 0, 0),
+                FontWeight = FontWeights.SemiBold
+            };
+            addFolderBtn.Click += OnAddFamilyFolderClick;
+            DockPanel.SetDock(addFolderBtn, Dock.Right);
+            famInputBar.Children.Add(addFolderBtn);
+
+            var browseFolderBtn = new Button
+            {
+                Content = "Browse...",
+                Padding = new Thickness(10, 4, 10, 4),
+                Margin = new Thickness(6, 0, 0, 0)
+            };
+            browseFolderBtn.Click += OnBrowseFamilyFolderClick;
+            DockPanel.SetDock(browseFolderBtn, Dock.Right);
+            famInputBar.Children.Add(browseFolderBtn);
+
+            _familyFolderInput = new TextBox
+            {
+                Height = 26,
+                VerticalContentAlignment = VerticalAlignment.Center,
+                Padding = new Thickness(6, 0, 6, 0),
+                ToolTip = "Paste a local or UNC folder path containing .rfa families, or click Browse..."
+            };
+            famInputBar.Children.Add(_familyFolderInput);
+            DockPanel.SetDock(famInputBar, Dock.Top);
+            famRoot.Children.Add(famInputBar);
+
+            _familyFoldersFeedback = new TextBlock
+            {
+                FontSize = 11.5,
+                Margin = new Thickness(0, 6, 0, 0),
+                Foreground = new SolidColorBrush(Color.FromRgb(71, 85, 105))
+            };
+            DockPanel.SetDock(_familyFoldersFeedback, Dock.Bottom);
+            famRoot.Children.Add(_familyFoldersFeedback);
+
+            _familyFoldersList = new ListBox
+            {
+                BorderBrush = new SolidColorBrush(Color.FromRgb(203, 213, 225)),
+                BorderThickness = new Thickness(1),
+                FontSize = 12
+            };
+            famRoot.Children.Add(_familyFoldersList);
+
+            tabs.Items.Add(new TabItem
+            {
+                Header = "Family folders",
+                Content = famRoot
+            });
+
             root.Children.Add(tabs);
             Content = root;
 
@@ -335,6 +418,7 @@ namespace ZG.Mcp.Revit.UI
 
             RefreshState();
             RefreshClientApps();
+            RefreshFamilyFolders();
         }
 
         public void RefreshState()
@@ -718,6 +802,64 @@ namespace ZG.Mcp.Revit.UI
         private void UpdateActivityTabHeader()
         {
             _activityTab.Header = _rows.Count > 0 ? $"Activity Log ({_rows.Count})" : "Activity Log";
+        }
+
+        private void RefreshFamilyFolders()
+        {
+            _familyFoldersList.Items.Clear();
+            foreach (string folder in _app.GetFamilyFolders())
+            {
+                _familyFoldersList.Items.Add(folder);
+            }
+        }
+
+        private void OnBrowseFamilyFolderClick(object sender, RoutedEventArgs e)
+        {
+            var dlg = new Microsoft.Win32.OpenFileDialog
+            {
+                Title = "Select a folder containing Revit families (.rfa)",
+                CheckFileExists = false,
+                CheckPathExists = true,
+                ValidateNames = false,
+                FileName = "Select Folder"
+            };
+
+            if (dlg.ShowDialog(this) == true)
+            {
+                string dir = System.IO.Path.GetDirectoryName(dlg.FileName);
+                if (!string.IsNullOrEmpty(dir))
+                {
+                    _familyFolderInput.Text = dir;
+                }
+            }
+        }
+
+        private void OnAddFamilyFolderClick(object sender, RoutedEventArgs e)
+        {
+            string path = _familyFolderInput.Text?.Trim();
+            if (_app.AddFamilyFolder(path, out string err))
+            {
+                _familyFolderInput.Text = string.Empty;
+                _familyFoldersFeedback.Foreground = new SolidColorBrush(Color.FromRgb(22, 101, 52));
+                _familyFoldersFeedback.Text = $"Added '{path}'.";
+                RefreshFamilyFolders();
+            }
+            else
+            {
+                _familyFoldersFeedback.Foreground = new SolidColorBrush(Color.FromRgb(185, 28, 28));
+                _familyFoldersFeedback.Text = err;
+            }
+        }
+
+        private void OnRemoveFamilyFolderClick(object sender, RoutedEventArgs e)
+        {
+            if (_familyFoldersList.SelectedItem is string selected)
+            {
+                _app.RemoveFamilyFolder(selected);
+                _familyFoldersFeedback.Foreground = new SolidColorBrush(Color.FromRgb(71, 85, 105));
+                _familyFoldersFeedback.Text = $"Removed '{selected}'.";
+                RefreshFamilyFolders();
+            }
         }
 
         private static string GetInstalledShimPath()
