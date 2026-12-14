@@ -60,12 +60,17 @@ namespace ZG.Mcp.Revit
                 _dispatcher,
                 () => _permissionProfile,
                 () => _httpServer?.StartedUtc);
+            Z1ViewTools.RegisterAll(registry, _dispatcher);
+
+            var resources = new ResourceRegistry();
+            Z1Resources.RegisterAll(resources, _dispatcher);
 
             _mcpServer = new McpServer(
                 registry,
                 () => _permissionProfile,
                 _journal,
-                entry => _activityLog.Add(entry));
+                entry => _activityLog.Add(entry),
+                resources: resources);
 
             _httpServer = new McpHttpServer(_mcpServer);
 

@@ -18,14 +18,29 @@ ZG MCP **never** pretends to talk to Revit when Revit is closed.
 - **`src/ZG.Mcp.Shim`** (`net8.0`, `zg-mcp.exe`): stdio ↔ localhost HTTP proxy with live session discovery (`--revit 2024`, `--pid <N>`).
 - **Single-source version**: defined once in `Directory.Build.props` (`ZgMcpVersion`) and surfaced in the ZG MCP window title, `revit_status`, MCP `serverInfo`, and the Windows installer filename.
 
-## Z0 Read-Only Tools
+## Tools (Z0 Core + Z1 Views)
 
-| Tool | Description |
-|---|---|
-| `revit_status` | ZG MCP version, Revit version/build, open documents, active doc/view, permission profile, uptime |
-| `model_summary` | Levels (mm), grids, phases, worksets, links (loaded?), top 40 category counts, units, path, worksharing |
-| `find_elements` | Search by category, family, type, level, parameter equals/contains, active view, or bbox (mm); paginated (50/page) |
-| `get_element` | Inspect by `id` or `uniqueId`: instance + type parameters, location (mm), bbox (mm), level, host, MEP connectors, workset, phase |
+| Tool | Permission | Description |
+|---|---|---|
+| `revit_status` | Read Only | ZG MCP version, Revit version/build, open documents, active doc/view, permission profile, uptime |
+| `model_summary` | Read Only | Levels (mm), grids, phases, worksets, links (loaded?), top 40 category counts, units, path, worksharing |
+| `find_elements` | Read Only | Search by category, family, type, level, parameter equals/contains, active view, or bbox (mm); paginated (50/page) |
+| `get_element` | Read Only | Inspect by `id` or `uniqueId`: instance + type parameters, location (mm), bbox (mm), level, host, MEP connectors, workset, phase |
+| `list_views` | Read Only | List views by type, level, name, template flag, or sheet placement (paginated) |
+| `open_view` | Read Only | Activate and bring a view to the front in Revit by id or name |
+| `view_capture` | Read Only | Export a view (plan, section, 3D, or sheet) as PNG base64 image with optional element highlight and region crop |
+| `create_view` | Document | Create floor/ceiling/structural plan, section, elevation, 3D isometric, or drafting view (`dry_run`, `unique_name`) |
+| `set_view_range` | Document | Set a plan view's top, cut, bottom, and depth planes in mm (`dry_run`) |
+| `crop_view` | Document | Crop a view from bbox (mm) or element ids + padding, and toggle crop/annotation crop (`dry_run`) |
+| `set_view_properties` | Document | Update scale, detail level, discipline, visual style, phase, and phase filter (`dry_run`) |
+| `apply_view_template` | Document | Apply or clear a view template by name or id (`dry_run`) |
+| `isolate_elements` | Document | Temporarily isolate or hide elements/categories in a view, or reset (`dry_run`) |
+
+### MCP Resources
+
+- `revit://model/summary` (`application/json`) — active model summary
+- `revit://view/active` (`application/json`) — active view name, type, level, scale, crop box, and plan view range
+- `revit://standards` (`text/plain`) — office BIM standards (placeholder until Z5)
 
 ## Install (Revit 2022–2027)
 
@@ -34,10 +49,10 @@ ZG MCP **never** pretends to talk to Revit when Revit is closed.
 Build or download `ZG-MCP-Setup-<version>.exe` (built into `deploy/installer/output/`):
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\deploy\build-installer.ps1 -Version 0.2.0
+powershell -NoProfile -ExecutionPolicy Bypass -File .\deploy\build-installer.ps1 -Version 0.3.0
 ```
 
-Run `ZG-MCP-Setup-0.2.0.exe` (with Revit closed):
+Run `ZG-MCP-Setup-0.3.0.exe` (with Revit closed):
 - Displays the MIT license.
 - Pre-ticks every Revit year (2022–2027) detected in `%APPDATA%\Autodesk\Revit\Addins\<year>`.
 - Optional final page pre-ticks detected AI apps (Claude Desktop, Claude Code, Antigravity, Gemini CLI, Cursor, Windsurf, VS Code, OpenAI Codex, Hermes) to connect `zg-revit` automatically with backups.

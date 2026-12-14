@@ -133,6 +133,13 @@ namespace ZG.Mcp.Revit.Tools
                     Document doc = ResolveDocument(uiApp, requestedDoc, out ToolResult docErr);
                     if (doc == null) return docErr;
 
+                    JObject data = BuildModelSummaryData(doc, out string summary);
+                    return ToolResult.Ok(summary, data);
+                }, cancellationToken: ctx.CancellationToken));
+        }
+
+        internal static JObject BuildModelSummaryData(Document doc, out string summary)
+        {
                     string centralPath = null;
                     if (doc.IsWorkshared)
                     {
@@ -276,10 +283,8 @@ namespace ZG.Mcp.Revit.Tools
                         ["categoryCounts"] = topCategories
                     };
 
-                    return ToolResult.Ok(
-                        $"Model '{doc.Title}': {levels.Count} level(s), {grids.Count} grid(s), {links.Count} link(s), {totalInstances} categorized element(s).",
-                        data);
-                }, cancellationToken: ctx.CancellationToken));
+                    summary = $"Model '{doc.Title}': {levels.Count} level(s), {grids.Count} grid(s), {links.Count} link(s), {totalInstances} categorized element(s).";
+                    return data;
         }
 
         private static ToolDefinition BuildFindElements(RevitDispatcher dispatcher)
@@ -649,7 +654,7 @@ namespace ZG.Mcp.Revit.Tools
                 }, cancellationToken: ctx.CancellationToken));
         }
 
-        private static Document ResolveDocument(UIApplication uiApp, string requestedTitle, out ToolResult error)
+        internal static Document ResolveDocument(UIApplication uiApp, string requestedTitle, out ToolResult error)
         {
             error = null;
             if (string.IsNullOrWhiteSpace(requestedTitle))
@@ -685,7 +690,7 @@ namespace ZG.Mcp.Revit.Tools
             return null;
         }
 
-        private static bool TryResolveCategoryId(Document doc, string input, out ElementId categoryId)
+        internal static bool TryResolveCategoryId(Document doc, string input, out ElementId categoryId)
         {
             categoryId = ElementId.InvalidElementId;
             if (string.IsNullOrWhiteSpace(input)) return false;

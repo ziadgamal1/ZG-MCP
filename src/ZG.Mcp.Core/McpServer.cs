@@ -24,6 +24,7 @@ namespace ZG.Mcp.Core
         };
 
         private readonly ToolRegistry _registry;
+        private readonly ResourceRegistry _resources;
         private readonly Func<PermissionProfile> _getPermissionProfile;
         private readonly AuditJournal _journal;
         private readonly Action<AuditEntry> _onCallCompleted;
@@ -36,9 +37,11 @@ namespace ZG.Mcp.Core
             Func<PermissionProfile> getPermissionProfile,
             AuditJournal journal = null,
             Action<AuditEntry> onCallCompleted = null,
-            McpServerOptions options = null)
+            McpServerOptions options = null,
+            ResourceRegistry resources = null)
         {
             _registry = registry ?? throw new ArgumentNullException(nameof(registry));
+            _resources = resources ?? new ResourceRegistry();
             _getPermissionProfile = getPermissionProfile ?? (() => PermissionProfile.ReadOnly);
             _journal = journal;
             _onCallCompleted = onCallCompleted;
@@ -149,8 +152,12 @@ namespace ZG.Mcp.Core
                 case "resources/list":
                     return isNotification ? null : CreateResultObject(idToken, new JObject
                     {
-                        ["resources"] = new JArray()
+                        ["resources"] = _resources.ToMcpResourceList()
                     });
+
+                case "resources/read":
+                    return await HandleResourceReadAsync(idToken, isNotification, req["params"], clientHint, cancellationToken)
+                        .ConfigureAwait(false);
 
                 case "prompts/list":
                     return isNotification ? null : CreateResultObject(idToken, new JObject
@@ -259,6 +266,50 @@ namespace ZG.Mcp.Core
                 return null;
 
             return CreateResultObject(idToken, result.ToMcpCallResult(_options.MaxResultBytes));
+        }
+
+        private async Task<JObject> HandleResourceReadAsync(
+            JToken idToken,
+            bool isNotification,
+            JToken paramsToken,
+            string clientHint,
+            CancellationToken cancellationToken)
+        {
+            if (!(paramsToken is JObject paramsObj) ||
+                paramsObj["uri"]?.Type != JTokenType.String ||
+                string.IsNullOrWhiteSpace((string)paramsObj["uri"]))
+            {
+                return isNotification ? null : CreateErrorObject(idToken, -32602, "Invalid params: resources/read requires a non-empty 'uri' string.");
+            }
+
+            string uri = (string)paramsObj["uri"];
+            if (!_resources.TryGet(uri, out ResourceDefinition def))
+            {
+                return isNotification ? null : CreateErrorObject(idToken, -32002, $"Resource not found: '{uri}'.");
+            }
+
+            string effectiveClient = !string.IsNullOrWhiteSpace(clientHint) ? clientHint : _lastClientName;
+            var ctx = new ToolExecutionContext
+            {
+                ClientName = effectiveClient,
+                ActivePermission = _getPermissionProfile(),
+                CancellationToken = cancellationToken
+            };
+
+            try
+            {
+                ResourceContentResult content = await def.Handler(ctx).ConfigureAwait(false);
+                if (isNotification) return null;
+
+                return CreateResultObject(idToken, new JObject
+                {
+                    ["contents"] = new JArray { content.ToMcpContentItem() }
+                });
+            }
+            catch (Exception ex)
+            {
+                return isNotification ? null : CreateErrorObject(idToken, -32603, "Resource read failed: " + ex.Message);
+            }
         }
 
         private static JObject CreateResultObject(JToken idToken, JObject result)
