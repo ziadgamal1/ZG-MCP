@@ -67,7 +67,7 @@ namespace ZG.Mcp.Shim
         public const int ExitRevitExited = 3;
 
         public const string NoRevitMessage =
-            "ZG MCP: Revit is not running (or the ZG MCP server is not started in Revit: ZG tab \u25B8 Start). Nothing to connect to.";
+            "ZG MCP: Revit is not running (or the ZG MCP server is not started in Revit: Add-Ins tab \u25B8 ZG MCP \u25B8 Start). Nothing to connect to.";
 
         private readonly HttpClient _http;
         private readonly Func<int, bool> _isProcessAlive;

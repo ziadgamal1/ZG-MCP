@@ -1,0 +1,9 @@
+<Project>
+  <PropertyGroup>
+    <ZgMcpVersion>0.1.0</ZgMcpVersion>
+    <Version>$(ZgMcpVersion)</Version>
+    <AssemblyVersion>$(ZgMcpVersion).0</AssemblyVersion>
+    <FileVersion>$(ZgMcpVersion).0</FileVersion>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+  </PropertyGroup>
+</Project>

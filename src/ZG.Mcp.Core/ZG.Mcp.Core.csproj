@@ -7,7 +7,6 @@
     <ImplicitUsings>disable</ImplicitUsings>
     <RootNamespace>ZG.Mcp.Core</RootNamespace>
     <AssemblyName>ZG.Mcp.Core</AssemblyName>
-    <Version>0.1.0</Version>
   </PropertyGroup>
 
   <ItemGroup>

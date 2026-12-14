@@ -11,7 +11,7 @@ namespace ZG.Mcp.Core
     public sealed class McpServerOptions
     {
         public string ServerName { get; set; } = "zg-mcp";
-        public string ServerVersion { get; set; } = "0.1.0";
+        public string ServerVersion { get; set; } = ZgMcpVersionInfo.Current;
         public int MaxResultBytes { get; set; } = ResultSizer.DefaultMaxBytes;
     }
 
@@ -217,7 +217,7 @@ namespace ZG.Mcp.Core
                     result = ToolResult.Error(
                         "PERMISSION_DENIED",
                         $"Tool '{tool.Name}' requires '{PermissionProfiles.ToDisplayName(tool.RequiredPermission)}' permission, but Revit is set to '{PermissionProfiles.ToDisplayName(activeProfile)}'.",
-                        $"In Revit, switch ZG tab -> MCP -> Permission to '{PermissionProfiles.ToDisplayName(tool.RequiredPermission)}' or higher and retry.");
+                        $"In Revit, open Add-Ins tab -> ZG MCP -> Permission Profile and switch to '{PermissionProfiles.ToDisplayName(tool.RequiredPermission)}' or higher, then retry.");
                 }
                 else
                 {

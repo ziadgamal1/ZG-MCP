@@ -85,5 +85,6 @@ Write-Host "  Stdio shim      : $installedShim"
 Write-Host ""
 Write-Host "Next steps:" -ForegroundColor Yellow
 Write-Host "  1. Start Revit $Version."
-Write-Host "  2. Open the 'ZG' ribbon tab -> MCP panel -> click 'Start Server'."
-Write-Host "  3. Point your MCP client at: $installedShim"
+Write-Host "  2. Open Revit's 'Add-Ins' tab -> 'ZG MCP' panel -> click 'ZG MCP'."
+Write-Host "  3. Click 'Start' in the ZG MCP window (or enable auto-start)."
+Write-Host "  4. Point your MCP client at: $installedShim"

@@ -31,6 +31,11 @@ description: Workspace build, test, and architecture rules for working on D:\ZG-
   python tests\smoke\smoke.py
   python tests\smoke\smoke.py --live
   ```
+- Build Windows installer exe (Inno Setup 6 at `%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe`):
+  ```powershell
+  .\deploy\build-installer.ps1 -Version 0.1.0
+  ```
+- Single-source version lives in `Directory.Build.props` (`ZgMcpVersion`); do not hardcode versions in `.csproj` or C#.
 - Revit 2024 is at `D:\Autodesk\Revit 2024`; agents cannot launch Revit—the user tests live Revit behavior.
 
 ## Hard Architecture Rules

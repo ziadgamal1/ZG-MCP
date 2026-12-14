@@ -82,6 +82,7 @@ namespace ZG.Mcp.Revit.Tools
 
                     var data = new JObject
                     {
+                        ["serverVersion"] = ZgMcpVersionInfo.Current,
                         ["version"] = app.VersionNumber,
                         ["versionName"] = app.VersionName,
                         ["build"] = app.VersionBuild,
@@ -100,7 +101,7 @@ namespace ZG.Mcp.Revit.Tools
                         : "no active document";
 
                     return ToolResult.Ok(
-                        $"Revit {app.VersionNumber} ({app.VersionBuild}), {docs.Count} open doc(s), {activeDesc}, profile {PermissionProfiles.ToDisplayName(perm)}.",
+                        $"ZG MCP v{ZgMcpVersionInfo.Current} on Revit {app.VersionNumber} ({app.VersionBuild}), {docs.Count} open doc(s), {activeDesc}, profile {PermissionProfiles.ToDisplayName(perm)}.",
                         data);
                 }, cancellationToken: ctx.CancellationToken));
         }

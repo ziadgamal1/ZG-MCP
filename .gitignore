@@ -33,3 +33,6 @@ npm-debug.log*
 Thumbs.db
 *.tmp
 *.log
+
+# Installer outputs
+deploy/installer/output/

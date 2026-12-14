@@ -60,6 +60,8 @@ namespace ZG.Mcp.Core.Tests
             Assert.Equal(1, (int)resp["id"]);
             Assert.Equal(expected, (string)resp["result"]["protocolVersion"]);
             Assert.Equal("zg-mcp", (string)resp["result"]["serverInfo"]["name"]);
+            Assert.False(string.IsNullOrWhiteSpace(ZgMcpVersionInfo.Current));
+            Assert.Equal(ZgMcpVersionInfo.Current, (string)resp["result"]["serverInfo"]["version"]);
             Assert.NotNull(resp["result"]["capabilities"]["tools"]);
         }
 

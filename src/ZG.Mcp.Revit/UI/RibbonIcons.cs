@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
@@ -6,24 +7,10 @@ namespace ZG.Mcp.Revit.UI
 {
     internal static class RibbonIcons
     {
-        public static ImageSource CreateStatusIcon(bool running, int size)
-        {
-            Color fill = running ? Color.FromRgb(22, 163, 74) : Color.FromRgb(100, 116, 139);
-            Color stroke = running ? Color.FromRgb(21, 128, 61) : Color.FromRgb(71, 85, 105);
-            return RenderBadge(size, fill, stroke, running ? "ON" : "OFF");
-        }
-
-        public static ImageSource CreateCopyIcon(int size)
-        {
-            return RenderBadge(size, Color.FromRgb(37, 99, 235), Color.FromRgb(29, 78, 216), "CFG");
-        }
-
-        public static ImageSource CreateLogIcon(int size)
-        {
-            return RenderBadge(size, Color.FromRgb(30, 41, 59), Color.FromRgb(15, 23, 42), "LOG");
-        }
-
-        private static ImageSource RenderBadge(int size, Color fill, Color stroke, string label)
+        /// <summary>
+        /// Renders the ZG MCP ribbon button icon with a top-right status dot (green = running, grey = stopped).
+        /// </summary>
+        public static ImageSource CreateZgMcpIcon(bool running, int size)
         {
             var visual = new DrawingVisual();
             using (DrawingContext dc = visual.RenderOpen())
@@ -32,30 +19,30 @@ namespace ZG.Mcp.Revit.UI
                 double radius = size * 0.22;
                 var rect = new Rect(pad, pad, size - pad * 2, size - pad * 2);
 
-                var fillBrush = new SolidColorBrush(fill);
-                var strokePen = new Pen(new SolidColorBrush(stroke), size >= 32 ? 1.5 : 1.0);
-                dc.DrawRoundedRectangle(fillBrush, strokePen, rect, radius, radius);
+                var bgBrush = new SolidColorBrush(Color.FromRgb(30, 41, 59));
+                var borderPen = new Pen(new SolidColorBrush(Color.FromRgb(15, 23, 42)), size >= 32 ? 1.2 : 0.8);
+                dc.DrawRoundedRectangle(bgBrush, borderPen, rect, radius, radius);
 
-                // Inner dot or glyph
-                if (size >= 24)
-                {
-                    var ft = new FormattedText(
-                        label,
-                        System.Globalization.CultureInfo.InvariantCulture,
-                        FlowDirection.LeftToRight,
-                        new Typeface(new FontFamily("Segoe UI"), FontStyles.Normal, FontWeights.Bold, FontStretches.Normal),
-                        size * 0.30,
-                        Brushes.White,
-                        1.0);
-                    double tx = (size - ft.Width) / 2.0;
-                    double ty = (size - ft.Height) / 2.0;
-                    dc.DrawText(ft, new Point(tx, ty));
-                }
-                else
-                {
-                    double r = size * 0.20;
-                    dc.DrawEllipse(Brushes.White, null, new Point(size / 2.0, size / 2.0), r, r);
-                }
+                // Bold "ZG" emblem centered slightly lower-left so the status dot sits cleanly in top-right.
+                var ft = new FormattedText(
+                    "ZG",
+                    CultureInfo.InvariantCulture,
+                    FlowDirection.LeftToRight,
+                    new Typeface(new FontFamily("Segoe UI"), FontStyles.Normal, FontWeights.Bold, FontStretches.Normal),
+                    size >= 32 ? size * 0.38 : size * 0.42,
+                    Brushes.White,
+                    1.0);
+                double tx = (size - ft.Width) / 2.0 - size * 0.04;
+                double ty = (size - ft.Height) / 2.0 + size * 0.04;
+                dc.DrawText(ft, new Point(tx, ty));
+
+                // Status dot: green when running, grey when stopped.
+                Color dotColor = running ? Color.FromRgb(34, 197, 94) : Color.FromRgb(148, 163, 184);
+                double dotRadius = size >= 32 ? size * 0.16 : size * 0.19;
+                double cx = size - pad - dotRadius * 0.95;
+                double cy = pad + dotRadius * 0.95;
+                var ringPen = new Pen(Brushes.White, size >= 32 ? 1.5 : 1.0);
+                dc.DrawEllipse(new SolidColorBrush(dotColor), ringPen, new Point(cx, cy), dotRadius, dotRadius);
             }
 
             var bmp = new RenderTargetBitmap(size, size, 96, 96, PixelFormats.Pbgra32);

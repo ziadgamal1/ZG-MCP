@@ -9,7 +9,6 @@
     <ImplicitUsings>disable</ImplicitUsings>
     <RootNamespace>ZG.Mcp.Revit</RootNamespace>
     <AssemblyName>ZG.Mcp.Revit</AssemblyName>
-    <Version>0.1.0</Version>
     <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
     <OutputPath>bin\$(Configuration)\</OutputPath>
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
