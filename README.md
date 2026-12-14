@@ -34,12 +34,13 @@ ZG MCP **never** pretends to talk to Revit when Revit is closed.
 Build or download `ZG-MCP-Setup-<version>.exe` (built into `deploy/installer/output/`):
 
 ```powershell
-.\deploy\build-installer.ps1 -Version 0.1.0
+powershell -NoProfile -ExecutionPolicy Bypass -File .\deploy\build-installer.ps1 -Version 0.2.0
 ```
 
-Run `ZG-MCP-Setup-0.1.0.exe` (with Revit closed):
+Run `ZG-MCP-Setup-0.2.0.exe` (with Revit closed):
 - Displays the MIT license.
 - Pre-ticks every Revit year (2022–2027) detected in `%APPDATA%\Autodesk\Revit\Addins\<year>`.
+- Optional final page pre-ticks detected AI apps (Claude Desktop, Claude Code, Antigravity, Gemini CLI, Cursor, Windsurf, VS Code, OpenAI Codex, Hermes) to connect `zg-revit` automatically with backups.
 - Installs each selected year's add-in + `.addin` manifest and copies the stdio shim to `%LOCALAPPDATA%\ZG-MCP\bin\zg-mcp.exe`.
 - The uninstaller cleanly removes all installed add-ins, manifests, `%LOCALAPPDATA%\ZG-MCP\bin`, and `%LOCALAPPDATA%\ZG-MCP\sessions`.
 
@@ -48,15 +49,26 @@ Run `ZG-MCP-Setup-0.1.0.exe` (with Revit closed):
 Requires .NET 8 SDK (and .NET 10 SDK if building R27):
 
 ```powershell
-.\deploy\install.ps1 -Version 2024
+powershell -NoProfile -ExecutionPolicy Bypass -File .\deploy\install.ps1 -Version 2024
 ```
 
-### Using ZG MCP in Revit
+### Using ZG MCP in Revit (No CLI Needed)
 
 1. Open Revit and go to the built-in **Add-Ins** ribbon tab → **ZG MCP** panel.
 2. Click the **ZG MCP** button to open the modeless control window.
 3. Click **Start** (the button badge turns green, and you can optionally tick **Start automatically when Revit opens**).
-4. Use the **Copy Client Config** buttons inside the window to copy the Claude Code CLI command, Claude Desktop / agy / generic JSON snippet, or live Streamable HTTP endpoint (+ per-session token).
+4. In the **Connect your AI app** tab, click **Connect** next to Claude, Antigravity, VS Code, Hermes, Cursor, Windsurf, Gemini CLI, or Codex (or click **Connect all detected**). Every config file is backed up (`*.zgbak-<time>`) before editing. See [docs/clients.md](docs/clients.md) for exact paths and formats.
+
+### Optional IT / CLI Auto-Connect Subcommands
+
+`zg-mcp.exe` also exposes non-MCP utility subcommands (they never answer MCP handshake methods):
+
+```powershell
+zg-mcp.exe list-apps
+zg-mcp.exe connect --app claude-desktop
+zg-mcp.exe connect --all
+zg-mcp.exe disconnect --app claude-desktop
+```
 
 ## Client Configuration Snippets
 

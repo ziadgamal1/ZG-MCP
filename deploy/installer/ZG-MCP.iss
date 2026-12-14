@@ -1,6 +1,6 @@
-; ZG MCP — Per-user Inno Setup 6 installer (Revit 2022–2027 + stdio shim)
+; ZG MCP — Per-user Inno Setup 6 installer (Revit 2022–2027 + stdio shim + AI app auto-connect)
 #ifndef AppVersion
-  #define AppVersion "0.1.0"
+  #define AppVersion "0.2.0"
 #endif
 
 [Setup]
@@ -84,6 +84,9 @@ Type: filesandordirs; Name: "{localappdata}\ZG-MCP\sessions"
 var
   RevitYearsPage: TInputOptionWizardPage;
   RevitYears: array[0..5] of String;
+  AiAppsPage: TInputOptionWizardPage;
+  AiAppIds: array[0..9] of String;
+  AiAppNames: array[0..9] of String;
 
 function IsRevitRunning(): Boolean;
 var
@@ -98,6 +101,64 @@ begin
   except
     Result := False;
   end;
+end;
+
+function HasClaudeMsixPackage(): Boolean;
+var
+  FindRec: TFindRec;
+begin
+  Result := False;
+  if FindFirst(ExpandConstant('{localappdata}\Packages\Claude_*'), FindRec) then
+  begin
+    try
+      Result := (FindRec.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0;
+    finally
+      FindClose(FindRec);
+    end;
+  end;
+end;
+
+function DetectAiApp(AppId: String): Boolean;
+var
+  UserProfile, AppData, LocalAppData, HermesHome: String;
+begin
+  UserProfile := GetEnv('USERPROFILE');
+  AppData := ExpandConstant('{userappdata}');
+  LocalAppData := ExpandConstant('{localappdata}');
+  HermesHome := GetEnv('HERMES_HOME');
+  Result := False;
+
+  if AppId = 'claude-desktop' then
+    Result := DirExists(AppData + '\Claude') or HasClaudeMsixPackage() or
+              FileExists(LocalAppData + '\AnthropicClaude\claude.exe') or
+              FileExists(LocalAppData + '\Programs\claude\Claude.exe')
+  else if AppId = 'claude-code' then
+    Result := FileExists(UserProfile + '\.claude.json') or DirExists(UserProfile + '\.claude') or
+              FileExists(UserProfile + '\.local\bin\claude.exe') or FileExists(AppData + '\npm\claude.cmd')
+  else if AppId = 'antigravity' then
+    Result := FileExists(UserProfile + '\.gemini\config\mcp_config.json') or
+              DirExists(UserProfile + '\.gemini\config') or
+              FileExists(LocalAppData + '\agy\bin\agy.exe')
+  else if AppId = 'antigravity-ide' then
+    Result := FileExists(UserProfile + '\.gemini\antigravity\mcp_config.json') or
+              DirExists(UserProfile + '\.gemini\antigravity') or
+              FileExists(LocalAppData + '\Programs\antigravity\Antigravity.exe')
+  else if AppId = 'gemini-cli' then
+    Result := FileExists(UserProfile + '\.gemini\settings.json') or FileExists(AppData + '\npm\gemini.cmd')
+  else if AppId = 'cursor' then
+    Result := DirExists(UserProfile + '\.cursor') or FileExists(LocalAppData + '\Programs\cursor\Cursor.exe')
+  else if AppId = 'windsurf' then
+    Result := DirExists(UserProfile + '\.codeium\windsurf') or FileExists(LocalAppData + '\Programs\windsurf\Windsurf.exe')
+  else if AppId = 'vscode' then
+    Result := DirExists(AppData + '\Code\User') or
+              FileExists(LocalAppData + '\Programs\Microsoft VS Code\Code.exe') or
+              FileExists(ExpandConstant('{commonpf}\Microsoft VS Code\Code.exe'))
+  else if AppId = 'codex' then
+    Result := DirExists(UserProfile + '\.codex') or FileExists(AppData + '\npm\codex.cmd')
+  else if AppId = 'hermes' then
+    Result := ((HermesHome <> '') and DirExists(HermesHome)) or
+              FileExists('D:\Hermes\home\config.yaml') or
+              DirExists(UserProfile + '\.hermes');
 end;
 
 function InitializeSetup(): Boolean;
@@ -159,6 +220,35 @@ begin
       RevitYearsPage.Add('Autodesk Revit ' + RevitYears[I]);
     RevitYearsPage.Values[I] := Detected;
   end;
+
+  AiAppIds[0] := 'claude-desktop';   AiAppNames[0] := 'Claude Desktop';
+  AiAppIds[1] := 'claude-code';      AiAppNames[1] := 'Claude Code';
+  AiAppIds[2] := 'antigravity';      AiAppNames[2] := 'Antigravity (agy)';
+  AiAppIds[3] := 'antigravity-ide';  AiAppNames[3] := 'Antigravity IDE';
+  AiAppIds[4] := 'gemini-cli';       AiAppNames[4] := 'Gemini CLI';
+  AiAppIds[5] := 'cursor';           AiAppNames[5] := 'Cursor';
+  AiAppIds[6] := 'windsurf';         AiAppNames[6] := 'Windsurf';
+  AiAppIds[7] := 'vscode';           AiAppNames[7] := 'VS Code (Copilot)';
+  AiAppIds[8] := 'codex';            AiAppNames[8] := 'OpenAI Codex';
+  AiAppIds[9] := 'hermes';           AiAppNames[9] := 'Hermes';
+
+  AiAppsPage := CreateInputOptionPage(
+    RevitYearsPage.ID,
+    'Connect ZG MCP to these apps (optional)',
+    'Automatically register zg-revit in your installed AI apps (no CLI needed).',
+    'Detected apps are pre-ticked. A timestamped backup is created before any config file is edited. You can also connect or disconnect anytime inside Revit (Add-Ins -> ZG MCP).',
+    False,
+    False);
+
+  for I := 0 to 9 do
+  begin
+    Detected := DetectAiApp(AiAppIds[I]);
+    if Detected then
+      AiAppsPage.Add(AiAppNames[I] + ' (detected)')
+    else
+      AiAppsPage.Add(AiAppNames[I]);
+    AiAppsPage.Values[I] := Detected;
+  end;
 end;
 
 function IsRevitYearSelected(Year: String): Boolean;
@@ -180,26 +270,39 @@ end;
 function UpdateReadyMemo(Space, NewLine, MemoUserInfoInfo, MemoDirInfo, MemoTypeInfo, MemoComponentsInfo, MemoGroupInfo, MemoTasksInfo: String): String;
 var
   I: Integer;
-  SelectedList: String;
+  SelectedYears, SelectedApps: String;
 begin
-  SelectedList := '';
+  SelectedYears := '';
   for I := 0 to 5 do
   begin
     if RevitYearsPage.Values[I] then
     begin
-      if SelectedList <> '' then SelectedList := SelectedList + ', ';
-      SelectedList := SelectedList + RevitYears[I];
+      if SelectedYears <> '' then SelectedYears := SelectedYears + ', ';
+      SelectedYears := SelectedYears + RevitYears[I];
     end;
   end;
-  if SelectedList = '' then SelectedList := '(none selected — shim only)';
+  if SelectedYears = '' then SelectedYears := '(none selected — shim only)';
+
+  SelectedApps := '';
+  for I := 0 to 9 do
+  begin
+    if AiAppsPage.Values[I] then
+    begin
+      if SelectedApps <> '' then SelectedApps := SelectedApps + ', ';
+      SelectedApps := SelectedApps + AiAppNames[I];
+    end;
+  end;
+  if SelectedApps = '' then SelectedApps := '(none — configure later in Revit)';
 
   Result :=
     'Revit add-in versions:' + NewLine +
-    Space + SelectedList + NewLine + NewLine +
+    Space + SelectedYears + NewLine + NewLine +
     'Add-in install root:' + NewLine +
     Space + ExpandConstant('{userappdata}\Autodesk\Revit\Addins\<year>\ZG.Mcp') + NewLine + NewLine +
     'Stdio shim path:' + NewLine +
-    Space + ExpandConstant('{localappdata}\ZG-MCP\bin\zg-mcp.exe');
+    Space + ExpandConstant('{localappdata}\ZG-MCP\bin\zg-mcp.exe') + NewLine + NewLine +
+    'Connect AI apps:' + NewLine +
+    Space + SelectedApps;
 end;
 
 procedure WriteAddinManifest(Year: String);
@@ -227,6 +330,23 @@ begin
   SaveStringToFile(ManifestPath, Xml, False);
 end;
 
+procedure ConnectSelectedAiApps();
+var
+  I, ResultCode: Integer;
+  ShimExe: String;
+begin
+  ShimExe := ExpandConstant('{localappdata}\ZG-MCP\bin\zg-mcp.exe');
+  if not FileExists(ShimExe) then Exit;
+
+  for I := 0 to 9 do
+  begin
+    if AiAppsPage.Values[I] then
+    begin
+      Exec(ShimExe, 'connect --app ' + AiAppIds[I], '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    end;
+  end;
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   I: Integer;
@@ -238,5 +358,6 @@ begin
       if RevitYearsPage.Values[I] then
         WriteAddinManifest(RevitYears[I]);
     end;
+    ConnectSelectedAiApps();
   end;
 end;

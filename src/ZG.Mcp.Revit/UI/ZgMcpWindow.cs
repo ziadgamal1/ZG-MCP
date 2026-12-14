@@ -1,6 +1,9 @@
 using System;
+using System.Collections.Generic;
 using System.Collections.ObjectModel;
+using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Text;
 using System.Windows;
 using System.Windows.Controls;
@@ -8,6 +11,7 @@ using System.Windows.Data;
 using System.Windows.Media;
 using System.Windows.Shapes;
 using ZG.Mcp.Core;
+using ZG.Mcp.Core.Clients;
 using ZG.Mcp.Revit.Server;
 
 namespace ZG.Mcp.Revit.UI
@@ -43,6 +47,7 @@ namespace ZG.Mcp.Revit.UI
     {
         private readonly ZgMcpApplication _app;
         private readonly ActivityLogStore _store;
+        private readonly ClientConnector _connector;
         private readonly ObservableCollection<ActivityRow> _rows = new ObservableCollection<ActivityRow>();
 
         private readonly Ellipse _statusDot;
@@ -51,7 +56,10 @@ namespace ZG.Mcp.Revit.UI
         private readonly CheckBox _autoStartCheckBox;
         private readonly ComboBox _permissionCombo;
         private readonly TextBlock _permissionExplanation;
+        private readonly StackPanel _appsListPanel;
+        private readonly TextBlock _connectFeedback;
         private readonly TextBlock _copyFeedback;
+        private readonly TabItem _activityTab;
 
         private bool _updatingUi;
 
@@ -59,21 +67,22 @@ namespace ZG.Mcp.Revit.UI
         {
             _app = app ?? throw new ArgumentNullException(nameof(app));
             _store = store ?? throw new ArgumentNullException(nameof(store));
+            _connector = app.ClientConnector ?? new ClientConnector();
 
             Title = $"ZG MCP v{ZgMcpVersionInfo.Current}";
-            Width = 860;
-            Height = 620;
-            MinWidth = 680;
-            MinHeight = 460;
+            Width = 880;
+            Height = 680;
+            MinWidth = 700;
+            MinHeight = 540;
             WindowStartupLocation = WindowStartupLocation.CenterScreen;
             Background = new SolidColorBrush(Color.FromRgb(248, 250, 252));
             FontFamily = new FontFamily("Segoe UI");
 
             var root = new DockPanel { Margin = new Thickness(14) };
 
-            // Top controls stack (Server + Permission + Copy Config)
-            var controlsStack = new StackPanel();
-            DockPanel.SetDock(controlsStack, Dock.Top);
+            // Top always-visible cards: Server + Permission Profile
+            var topStack = new StackPanel();
+            DockPanel.SetDock(topStack, Dock.Top);
 
             // --- 1. Server section ---
             var serverPanel = new StackPanel();
@@ -122,7 +131,7 @@ namespace ZG.Mcp.Revit.UI
             _autoStartCheckBox.Unchecked += OnAutoStartChanged;
             serverPanel.Children.Add(_autoStartCheckBox);
 
-            controlsStack.Children.Add(CreateCard("Server", serverPanel));
+            topStack.Children.Add(CreateCard("Server", serverPanel));
 
             // --- 2. Permission profile section ---
             var permPanel = new StackPanel();
@@ -152,40 +161,111 @@ namespace ZG.Mcp.Revit.UI
             permRow.Children.Add(_permissionExplanation);
             permPanel.Children.Add(permRow);
 
-            controlsStack.Children.Add(CreateCard("Permission Profile", permPanel));
+            topStack.Children.Add(CreateCard("Permission Profile", permPanel));
+            root.Children.Add(topStack);
 
-            // --- 3. Copy client config section ---
-            var copyPanel = new StackPanel();
+            // Main tabbed area: Tab 1 = Connect your AI app (+ Copy Config), Tab 2 = Activity Log
+            var tabs = new TabControl
+            {
+                Background = Brushes.White,
+                BorderBrush = new SolidColorBrush(Color.FromRgb(203, 213, 225))
+            };
+
+            // === Tab 1: Connect your AI app ===
+            var connectTabRoot = new DockPanel { Margin = new Thickness(10) };
+
+            // Header bar with "Connect all detected" + "Refresh"
+            var connectHeader = new DockPanel { Margin = new Thickness(0, 0, 0, 8) };
+            var connectTitle = new TextBlock
+            {
+                Text = "One-click setup adds 'zg-revit' to your AI app's config (backup created automatically).",
+                VerticalAlignment = VerticalAlignment.Center,
+                Foreground = new SolidColorBrush(Color.FromRgb(71, 85, 105)),
+                FontSize = 12
+            };
+            DockPanel.SetDock(connectTitle, Dock.Left);
+            connectHeader.Children.Add(connectTitle);
+
+            var refreshBtn = new Button
+            {
+                Content = "Refresh",
+                Padding = new Thickness(10, 4, 10, 4),
+                Margin = new Thickness(8, 0, 0, 0)
+            };
+            refreshBtn.Click += (_, __) => RefreshClientApps();
+            DockPanel.SetDock(refreshBtn, Dock.Right);
+            connectHeader.Children.Add(refreshBtn);
+
+            var connectAllBtn = new Button
+            {
+                Content = "Connect all detected",
+                Padding = new Thickness(12, 4, 12, 4),
+                FontWeight = FontWeights.SemiBold
+            };
+            connectAllBtn.Click += OnConnectAllDetectedClick;
+            DockPanel.SetDock(connectAllBtn, Dock.Right);
+            connectHeader.Children.Add(connectAllBtn);
+
+            DockPanel.SetDock(connectHeader, Dock.Top);
+            connectTabRoot.Children.Add(connectHeader);
+
+            // Bottom copy-config bar + feedback
+            var bottomConnectStack = new StackPanel { Margin = new Thickness(0, 8, 0, 0) };
+            _connectFeedback = new TextBlock
+            {
+                FontSize = 12,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = new SolidColorBrush(Color.FromRgb(22, 101, 52)),
+                Margin = new Thickness(0, 0, 0, 8),
+                TextWrapping = TextWrapping.Wrap,
+                Visibility = Visibility.Collapsed
+            };
+            bottomConnectStack.Children.Add(_connectFeedback);
+
+            var manualCopyPanel = new StackPanel();
             var copyButtons = new WrapPanel { Orientation = Orientation.Horizontal };
-
-            var claudeCodeBtn = CreateActionButton("Copy Claude Code command", OnCopyClaudeCodeClick);
-            var stdioJsonBtn = CreateActionButton("Copy Claude Desktop / agy / generic JSON", OnCopyStdioJsonClick);
-            var httpBtn = CreateActionButton("Copy HTTP endpoint (+token)", OnCopyHttpClick);
-
-            copyButtons.Children.Add(claudeCodeBtn);
-            copyButtons.Children.Add(stdioJsonBtn);
-            copyButtons.Children.Add(httpBtn);
-            copyPanel.Children.Add(copyButtons);
+            copyButtons.Children.Add(CreateActionButton("Copy Claude Code command", OnCopyClaudeCodeClick));
+            copyButtons.Children.Add(CreateActionButton("Copy Claude Desktop / agy / generic JSON", OnCopyStdioJsonClick));
+            copyButtons.Children.Add(CreateActionButton("Copy HTTP endpoint (+token)", OnCopyHttpClick));
+            manualCopyPanel.Children.Add(copyButtons);
 
             _copyFeedback = new TextBlock
             {
-                Margin = new Thickness(0, 6, 0, 0),
+                Margin = new Thickness(0, 4, 0, 0),
                 FontSize = 11.5,
-                Foreground = new SolidColorBrush(Color.FromRgb(22, 101, 52)),
-                Text = "Stdio clients connect via %LOCALAPPDATA%\\ZG-MCP\\bin\\zg-mcp.exe; HTTP port and Bearer token rotate every restart."
+                Foreground = new SolidColorBrush(Color.FromRgb(71, 85, 105)),
+                Text = "Manual copy: stdio clients use %LOCALAPPDATA%\\ZG-MCP\\bin\\zg-mcp.exe; HTTP port & token rotate every restart."
             };
-            copyPanel.Children.Add(_copyFeedback);
+            manualCopyPanel.Children.Add(_copyFeedback);
+            bottomConnectStack.Children.Add(CreateCard("Manual Copy Client Config", manualCopyPanel, bottomMargin: 0));
 
-            controlsStack.Children.Add(CreateCard("Copy Client Config", copyPanel));
-            root.Children.Add(controlsStack);
+            DockPanel.SetDock(bottomConnectStack, Dock.Bottom);
+            connectTabRoot.Children.Add(bottomConnectStack);
 
-            // --- 4. Activity log section (fills remaining height) ---
-            var logHeader = new DockPanel { Margin = new Thickness(0, 4, 0, 6) };
+            // Scrollable app rows list
+            _appsListPanel = new StackPanel();
+            var appsScroll = new ScrollViewer
+            {
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                Content = _appsListPanel
+            };
+            connectTabRoot.Children.Add(appsScroll);
+
+            tabs.Items.Add(new TabItem
+            {
+                Header = "Connect your AI app",
+                Content = connectTabRoot
+            });
+
+            // === Tab 2: Activity Log ===
+            var logContainer = new DockPanel { Margin = new Thickness(10) };
+            var logHeader = new DockPanel { Margin = new Thickness(0, 0, 0, 6) };
             var logTitle = new TextBlock
             {
-                Text = "Activity Log (last 500 calls)",
+                Text = "Live MCP tool calls (last 500)",
                 FontWeight = FontWeights.SemiBold,
-                FontSize = 12.5,
+                FontSize = 12,
                 Foreground = new SolidColorBrush(Color.FromRgb(30, 41, 59)),
                 VerticalAlignment = VerticalAlignment.Center
             };
@@ -201,11 +281,11 @@ namespace ZG.Mcp.Revit.UI
             {
                 _store.Clear();
                 _rows.Clear();
+                UpdateActivityTabHeader();
             };
             DockPanel.SetDock(clearBtn, Dock.Right);
             logHeader.Children.Add(clearBtn);
 
-            var logContainer = new DockPanel();
             DockPanel.SetDock(logHeader, Dock.Top);
             logContainer.Children.Add(logHeader);
 
@@ -233,19 +313,28 @@ namespace ZG.Mcp.Revit.UI
             grid.Columns.Add(new DataGridTextColumn { Header = "Summary", Binding = new Binding("Summary"), Width = new DataGridLength(1, DataGridLengthUnitType.Star) });
 
             logContainer.Children.Add(grid);
-            root.Children.Add(logContainer);
 
+            _activityTab = new TabItem
+            {
+                Header = "Activity Log",
+                Content = logContainer
+            };
+            tabs.Items.Add(_activityTab);
+
+            root.Children.Add(tabs);
             Content = root;
 
             foreach (AuditEntry e in _store.Snapshot())
             {
                 _rows.Add(ActivityRow.FromAuditEntry(e));
             }
+            UpdateActivityTabHeader();
 
             _store.EntryAdded += OnEntryAdded;
             Closed += (_, __) => _store.EntryAdded -= OnEntryAdded;
 
             RefreshState();
+            RefreshClientApps();
         }
 
         public void RefreshState()
@@ -285,6 +374,237 @@ namespace ZG.Mcp.Revit.UI
             finally
             {
                 _updatingUi = false;
+            }
+        }
+
+        private void RefreshClientApps()
+        {
+            _appsListPanel.Children.Clear();
+            List<ClientAppState> states = _connector.GetAllStates();
+            foreach (ClientAppState state in states)
+            {
+                _appsListPanel.Children.Add(BuildClientAppRow(state));
+            }
+        }
+
+        private UIElement BuildClientAppRow(ClientAppState state)
+        {
+            var rowGrid = new Grid { Margin = new Thickness(0, 2, 0, 2) };
+            rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(36) });
+            rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            // Badge icon
+            var badge = new Border
+            {
+                Width = 28,
+                Height = 28,
+                CornerRadius = new CornerRadius(5),
+                Background = new SolidColorBrush(state.IsInstalled
+                    ? Color.FromRgb(30, 41, 59)
+                    : Color.FromRgb(148, 163, 184)),
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = new TextBlock
+                {
+                    Text = state.Badge,
+                    Foreground = Brushes.White,
+                    FontSize = 10.5,
+                    FontWeight = FontWeights.Bold,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center
+                }
+            };
+            Grid.SetColumn(badge, 0);
+            rowGrid.Children.Add(badge);
+
+            // Name + subtle path subtitle
+            var nameStack = new StackPanel
+            {
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(4, 0, 10, 0),
+                ToolTip = state.ConfigPath
+            };
+            nameStack.Children.Add(new TextBlock
+            {
+                Text = state.DisplayName,
+                FontWeight = FontWeights.SemiBold,
+                FontSize = 12.5,
+                Foreground = new SolidColorBrush(state.IsInstalled
+                    ? Color.FromRgb(15, 23, 42)
+                    : Color.FromRgb(100, 116, 139))
+            });
+            nameStack.Children.Add(new TextBlock
+            {
+                Text = state.ConfigPath ?? string.Empty,
+                FontSize = 10.5,
+                Foreground = new SolidColorBrush(Color.FromRgb(148, 163, 184)),
+                TextTrimming = TextTrimming.CharacterEllipsis
+            });
+            Grid.SetColumn(nameStack, 1);
+            rowGrid.Children.Add(nameStack);
+
+            // Status pill
+            Color pillBg;
+            Color pillFg;
+            switch (state.Status)
+            {
+                case ClientConnectionStatus.Connected:
+                    pillBg = Color.FromRgb(220, 252, 231);
+                    pillFg = Color.FromRgb(22, 101, 52);
+                    break;
+                case ClientConnectionStatus.NeedsRestart:
+                    pillBg = Color.FromRgb(254, 243, 199);
+                    pillFg = Color.FromRgb(146, 64, 14);
+                    break;
+                case ClientConnectionStatus.ConfigError:
+                    pillBg = Color.FromRgb(254, 226, 226);
+                    pillFg = Color.FromRgb(153, 27, 27);
+                    break;
+                case ClientConnectionStatus.NotConnected:
+                    pillBg = Color.FromRgb(241, 245, 249);
+                    pillFg = Color.FromRgb(51, 65, 85);
+                    break;
+                default:
+                    pillBg = Color.FromRgb(241, 245, 249);
+                    pillFg = Color.FromRgb(148, 163, 184);
+                    break;
+            }
+
+            var pill = new Border
+            {
+                Background = new SolidColorBrush(pillBg),
+                CornerRadius = new CornerRadius(10),
+                Padding = new Thickness(9, 3, 9, 3),
+                Margin = new Thickness(0, 0, 10, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+                ToolTip = state.Message,
+                Child = new TextBlock
+                {
+                    Text = state.StatusLabel,
+                    FontSize = 11.5,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = new SolidColorBrush(pillFg)
+                }
+            };
+            Grid.SetColumn(pill, 2);
+            rowGrid.Children.Add(pill);
+
+            // Action button
+            Button actionBtn;
+            if (state.HasConfigError)
+            {
+                actionBtn = new Button
+                {
+                    Content = "Open folder",
+                    Width = 96,
+                    Height = 26,
+                    ToolTip = state.Message
+                };
+                actionBtn.Click += (_, __) => OpenConfigFolder(state.ConfigPath);
+            }
+            else if (state.IsConnected)
+            {
+                actionBtn = new Button
+                {
+                    Content = "Disconnect",
+                    Width = 96,
+                    Height = 26
+                };
+                actionBtn.Click += (_, __) => OnDisconnectAppClick(state.Id);
+            }
+            else
+            {
+                actionBtn = new Button
+                {
+                    Content = "Connect",
+                    Width = 96,
+                    Height = 26,
+                    IsEnabled = state.IsInstalled
+                };
+                if (!state.IsInstalled)
+                {
+                    ToolTipService.SetShowOnDisabled(actionBtn, true);
+                    actionBtn.ToolTip = $"{state.DisplayName} was not detected on this computer.";
+                }
+                else
+                {
+                    actionBtn.Click += (_, __) => OnConnectAppClick(state.Id);
+                }
+            }
+            Grid.SetColumn(actionBtn, 3);
+            rowGrid.Children.Add(actionBtn);
+
+            return new Border
+            {
+                BorderBrush = new SolidColorBrush(Color.FromRgb(241, 245, 249)),
+                BorderThickness = new Thickness(0, 0, 0, 1),
+                Padding = new Thickness(4, 4, 4, 4),
+                Child = rowGrid
+            };
+        }
+
+        private void OnConnectAppClick(string appId)
+        {
+            ClientOperationResult res = _connector.Connect(appId);
+            ShowConnectFeedback(res.Ok, res.Message);
+            RefreshClientApps();
+        }
+
+        private void OnDisconnectAppClick(string appId)
+        {
+            ClientOperationResult res = _connector.Disconnect(appId);
+            ShowConnectFeedback(res.Ok, res.Message);
+            RefreshClientApps();
+        }
+
+        private void OnConnectAllDetectedClick(object sender, RoutedEventArgs e)
+        {
+            List<ClientOperationResult> results = _connector.ConnectAllDetected();
+            if (results.Count == 0)
+            {
+                ShowConnectFeedback(false, "No supported AI apps were detected on this computer.");
+                return;
+            }
+
+            int okCount = results.Count(r => r.Ok);
+            int errCount = results.Count - okCount;
+            string names = string.Join(", ", results.Where(r => r.Ok).Select(r => r.DisplayName));
+            string msg = errCount == 0
+                ? $"Connected {okCount} app(s) ({names}). Restart those apps to load ZG MCP."
+                : $"Connected {okCount} app(s); {errCount} had config errors (see rows highlighted in red).";
+
+            ShowConnectFeedback(errCount == 0, msg);
+            RefreshClientApps();
+        }
+
+        private void ShowConnectFeedback(bool ok, string message)
+        {
+            _connectFeedback.Visibility = Visibility.Visible;
+            _connectFeedback.Foreground = new SolidColorBrush(ok
+                ? Color.FromRgb(22, 101, 52)
+                : Color.FromRgb(185, 28, 28));
+            _connectFeedback.Text = message ?? string.Empty;
+        }
+
+        private void OpenConfigFolder(string configPath)
+        {
+            try
+            {
+                if (File.Exists(configPath))
+                {
+                    Process.Start("explorer.exe", $"/select,\"{configPath}\"");
+                    return;
+                }
+                string dir = System.IO.Path.GetDirectoryName(configPath);
+                if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir))
+                {
+                    Process.Start("explorer.exe", $"\"{dir}\"");
+                }
+            }
+            catch (Exception ex)
+            {
+                ShowConnectFeedback(false, "Could not open folder: " + ex.Message);
             }
         }
 
@@ -391,7 +711,13 @@ namespace ZG.Mcp.Revit.UI
                 {
                     _rows.RemoveAt(_rows.Count - 1);
                 }
+                UpdateActivityTabHeader();
             }));
+        }
+
+        private void UpdateActivityTabHeader()
+        {
+            _activityTab.Header = _rows.Count > 0 ? $"Activity Log ({_rows.Count})" : "Activity Log";
         }
 
         private static string GetInstalledShimPath()
@@ -417,7 +743,7 @@ namespace ZG.Mcp.Revit.UI
             }
         }
 
-        private static Border CreateCard(string heading, UIElement body)
+        private static Border CreateCard(string heading, UIElement body, double bottomMargin = 10)
         {
             var stack = new StackPanel();
             stack.Children.Add(new TextBlock
@@ -436,8 +762,8 @@ namespace ZG.Mcp.Revit.UI
                 BorderBrush = new SolidColorBrush(Color.FromRgb(226, 232, 240)),
                 BorderThickness = new Thickness(1),
                 CornerRadius = new CornerRadius(6),
-                Padding = new Thickness(12, 10, 12, 10),
-                Margin = new Thickness(0, 0, 0, 10),
+                Padding = new Thickness(12, 9, 12, 9),
+                Margin = new Thickness(0, 0, 0, bottomMargin),
                 Child = stack
             };
         }
@@ -447,7 +773,7 @@ namespace ZG.Mcp.Revit.UI
             var btn = new Button
             {
                 Content = label,
-                Padding = new Thickness(10, 5, 10, 5),
+                Padding = new Thickness(10, 4, 10, 4),
                 Margin = new Thickness(0, 0, 8, 4)
             };
             btn.Click += onClick;

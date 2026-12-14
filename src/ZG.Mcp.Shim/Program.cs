@@ -12,6 +12,11 @@ namespace ZG.Mcp.Shim
             Console.InputEncoding = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
             Console.OutputEncoding = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
 
+            if (ClientCliCommands.IsSubcommand(args))
+            {
+                return ClientCliCommands.Execute(args, Console.Out, Console.Error);
+            }
+
             if (!ShimOptions.TryParse(args, out ShimOptions options, out string error))
             {
                 await Console.Error.WriteLineAsync("ZG MCP: " + error).ConfigureAwait(false);

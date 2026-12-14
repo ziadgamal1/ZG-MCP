@@ -7,6 +7,7 @@ using Autodesk.Revit.DB.Events;
 using Autodesk.Revit.UI;
 using Autodesk.Revit.UI.Events;
 using ZG.Mcp.Core;
+using ZG.Mcp.Core.Clients;
 using ZG.Mcp.Revit.Dispatch;
 using ZG.Mcp.Revit.Server;
 using ZG.Mcp.Revit.Settings;
@@ -27,6 +28,7 @@ namespace ZG.Mcp.Revit
         private McpServer _mcpServer;
         private McpHttpServer _httpServer;
         private UserSettings _settings;
+        private ClientConnector _clientConnector;
         private string _revitVersion = "unknown";
         private List<string> _lastKnownDocuments = new List<string>();
 
@@ -37,12 +39,14 @@ namespace ZG.Mcp.Revit
         public McpHttpServer HttpServer => _httpServer;
         public PermissionProfile PermissionProfile => _permissionProfile;
         public bool AutoStartEnabled => _settings?.AutoStart ?? false;
+        public ClientConnector ClientConnector => _clientConnector;
 
         public Result OnStartup(UIControlledApplication application)
         {
             Instance = this;
             _revitVersion = application.ControlledApplication.VersionNumber ?? "unknown";
             _settings = UserSettings.Load();
+            _clientConnector = new ClientConnector();
 
             _dispatcher = new RevitDispatcher();
             _dispatcher.Initialize();

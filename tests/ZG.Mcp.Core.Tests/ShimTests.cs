@@ -9,6 +9,7 @@ using System.Threading.Tasks;
 using Newtonsoft.Json.Linq;
 using Xunit;
 using ZG.Mcp.Core;
+using ZG.Mcp.Core.Clients;
 using ZG.Mcp.Shim;
 
 namespace ZG.Mcp.Core.Tests
@@ -244,6 +245,59 @@ namespace ZG.Mcp.Core.Tests
             finally
             {
                 if (Directory.Exists(sessionsDir)) Directory.Delete(sessionsDir, true);
+            }
+        }
+
+        [Fact]
+        public void ClientCliSubcommands_ConnectListDisconnect_NeverRunMcp()
+        {
+            string root = Path.Combine(Path.GetTempPath(), "zg-mcp-cli-test-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                string userDir = Path.Combine(root, "User");
+                string appData = Path.Combine(root, "Roaming");
+                string localData = Path.Combine(root, "Local");
+                Directory.CreateDirectory(Path.Combine(userDir, ".cursor"));
+                Directory.CreateDirectory(appData);
+                Directory.CreateDirectory(localData);
+
+                var env = new ClientEnvironment
+                {
+                    UserProfile = userDir,
+                    AppData = appData,
+                    LocalAppData = localData,
+                    ProgramFiles = root,
+                    DefaultHermesHome = null,
+                    PathEnv = string.Empty,
+                    ShimExecutablePath = @"C:\Users\ziad\AppData\Local\ZG-MCP\bin\zg-mcp.exe",
+                    GetRunningProcessSignature = _ => null
+                };
+
+                Assert.True(ClientCliCommands.IsSubcommand(new[] { "connect", "--app", "cursor" }));
+                Assert.True(ClientCliCommands.IsSubcommand(new[] { "disconnect", "--app", "cursor" }));
+                Assert.True(ClientCliCommands.IsSubcommand(new[] { "list-apps" }));
+                Assert.False(ClientCliCommands.IsSubcommand(new[] { "--revit", "2024" }));
+
+                var outW = new StringWriter();
+                var errW = new StringWriter();
+                int rcConnect = ClientCliCommands.Execute(new[] { "connect", "--app", "cursor" }, outW, errW, env);
+                Assert.Equal(0, rcConnect);
+                Assert.Contains("cursor: OK", outW.ToString());
+
+                outW = new StringWriter();
+                int rcList = ClientCliCommands.Execute(new[] { "list-apps", "--detected" }, outW, errW, env);
+                Assert.Equal(0, rcList);
+                Assert.Contains("cursor", outW.ToString());
+                Assert.Contains("Connected", outW.ToString());
+
+                outW = new StringWriter();
+                int rcDisc = ClientCliCommands.Execute(new[] { "disconnect", "--app", "cursor" }, outW, errW, env);
+                Assert.Equal(0, rcDisc);
+                Assert.Contains("cursor: OK", outW.ToString());
+            }
+            finally
+            {
+                if (Directory.Exists(root)) Directory.Delete(root, true);
             }
         }
     }
