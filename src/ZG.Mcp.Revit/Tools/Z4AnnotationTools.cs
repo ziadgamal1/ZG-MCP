@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using Autodesk.Revit.DB;
+using Autodesk.Revit.DB.Architecture;
+using Autodesk.Revit.DB.Mechanical;
 using Autodesk.Revit.UI;
 using Newtonsoft.Json.Linq;
 using ZG.Mcp.Core;
@@ -15,6 +17,7 @@ namespace ZG.Mcp.Revit.Tools
         public static void RegisterAll(ToolRegistry registry, RevitDispatcher dispatcher)
         {
             Register(registry, dispatcher, Z4ToolSchemas.TagElements, HandleTagElements);
+            Register(registry, dispatcher, Z4ToolSchemas.CreateRoomTags, HandleCreateRoomTags);
             Register(registry, dispatcher, Z4ToolSchemas.DimensionElements, HandleDimensionElements);
             Register(registry, dispatcher, Z4ToolSchemas.CreateTextNote, HandleCreateTextNote);
             Register(registry, dispatcher, Z4ToolSchemas.RevisionCloud, HandleRevisionCloud);
@@ -103,7 +106,95 @@ namespace ZG.Mcp.Revit.Tools
                 ? parsedOff
                 : new Vec3Mm(0, 0, 0);
 
-            // Find already-tagged element IDs & existing tag boxes in this view.
+            return ExecuteTagBatch(doc, view, targets, tagSymbol, addLeader, placement, offsetMm, retag, dryRun);
+        }
+
+        // =====================================================================
+        // 4b. create_room_tags
+        // =====================================================================
+        private static ToolResult HandleCreateRoomTags(UIApplication uiApp, JObject args)
+        {
+            Document doc = Z0Tools.ResolveDocument(uiApp, args?["document"]?.Value<string>(), out ToolResult docErr);
+            if (doc == null) return docErr;
+
+            View view = ResolveTargetView(doc, uiApp, args?["viewId"]?.Value<long?>(), args?["viewName"]?.Value<string>(), out ToolResult vErr);
+            if (view == null) return vErr;
+
+            List<Element> targets = new List<Element>();
+            if (!RevitModellingHelpers.TryParseElementIds(args?["roomIds"], "roomIds", out List<ElementId> explicitIds, out bool hasRoomIds, out ToolResult idErr))
+                return idErr;
+
+            if (hasRoomIds)
+            {
+                if (explicitIds.Count == 0)
+                    return ToolResult.Error("INVALID_PARAMS", "'roomIds' was provided as an empty array; refusing to fall back to all rooms.", "Provide at least one room id or omit 'roomIds'.");
+
+                var missingIds = new List<long>();
+                foreach (ElementId id in explicitIds)
+                {
+                    Element el = doc.GetElement(id);
+                    if (el == null)
+                    {
+                        missingIds.Add(RevitCompat.GetIdValue(id));
+                    }
+                    else if (!(el is Room))
+                    {
+                        return ToolResult.Error(
+                            "INVALID_ELEMENT",
+                            $"Element {RevitCompat.GetIdValue(id)} ('{el.Category?.Name ?? el.GetType().Name}') is not a Room.",
+                            "Pass Room element ids in 'roomIds' or use tag_elements for other categories.");
+                    }
+                    else
+                    {
+                        targets.Add(el);
+                    }
+                }
+                if (missingIds.Count > 0)
+                    return RevitModellingHelpers.BuildMissingElementsError(missingIds, "roomIds");
+            }
+            else
+            {
+                targets = new FilteredElementCollector(doc, view.Id)
+                    .OfCategory(BuiltInCategory.OST_Rooms)
+                    .WhereElementIsNotElementType()
+                    .OfType<Room>()
+                    .Where(r => r.Location is LocationPoint lp && lp.Point != null)
+                    .Cast<Element>()
+                    .ToList();
+            }
+
+            if (targets.Count == 0)
+                return ToolResult.Error("NOT_FOUND", $"No placed rooms found in view '{view.Name}'.", "Verify rooms are placed and visible in the target view, or pass explicit roomIds.");
+
+            if (!RevitModellingHelpers.CheckBatchLimit(targets.Count, "rooms to tag", out ToolResult batchErr))
+                return batchErr;
+
+            string tagTypeName = args?["tagType"]?.Value<string>()?.Trim();
+            FamilySymbol tagSymbol = null;
+            if (!string.IsNullOrEmpty(tagTypeName) && !tagTypeName.Equals("default", StringComparison.OrdinalIgnoreCase))
+            {
+                tagSymbol = RevitModellingHelpers.ResolveElementType<RoomTagType>(doc, null, tagTypeName, null, out ToolResult symErr);
+                if (tagSymbol == null) return symErr;
+            }
+
+            bool retag = args?["retag"]?.Value<bool?>() ?? false;
+            bool dryRun = args?["dry_run"]?.Value<bool?>() ?? false;
+
+            return ExecuteTagBatch(doc, view, targets, tagSymbol, addLeader: false, placement: "center", offsetMm: new Vec3Mm(0, 0, 0), retag: retag, dryRun: dryRun);
+        }
+
+        private static ToolResult ExecuteTagBatch(
+            Document doc,
+            View view,
+            List<Element> targets,
+            FamilySymbol tagSymbol,
+            bool addLeader,
+            string placement,
+            Vec3Mm offsetMm,
+            bool retag,
+            bool dryRun)
+        {
+            // Find already-tagged element IDs & existing tag boxes in this view (IndependentTag + SpatialElementTag).
             var alreadyTagged = new HashSet<long>();
             var occupiedBoxesMm = new List<Rect2Mm>();
             double approxTagW = Math.Max(400.0, view.Scale * 18.0);
@@ -116,74 +207,188 @@ namespace ZG.Mcp.Revit.Tools
 
                 XYZ hp = existingTag.TagHeadPosition;
                 if (hp != null)
-                {
                     occupiedBoxesMm.Add(Rect2Mm.FromCenter(UnitConverter.FeetToMm(hp.X), UnitConverter.FeetToMm(hp.Y), approxTagW, approxTagH));
-                }
+            }
+
+            foreach (SpatialElementTag spatialTag in new FilteredElementCollector(doc, view.Id).OfClass(typeof(SpatialElementTag)).Cast<SpatialElementTag>())
+            {
+                ElementId taggedId = ElementId.InvalidElementId;
+                if (spatialTag is RoomTag rt && rt.Room != null) taggedId = rt.Room.Id;
+                else if (spatialTag is AreaTag at && at.Area != null) taggedId = at.Area.Id;
+                else if (spatialTag is SpaceTag spt && spt.Space != null) taggedId = spt.Space.Id;
+
+                if (RevitCompat.IsValidId(taggedId))
+                    alreadyTagged.Add(RevitCompat.GetIdValue(taggedId));
+
+                XYZ hp = spatialTag.TagHeadPosition;
+                if (hp != null)
+                    occupiedBoxesMm.Add(Rect2Mm.FromCenter(UnitConverter.FeetToMm(hp.X), UnitConverter.FeetToMm(hp.Y), approxTagW, approxTagH));
             }
 
             return RevitTransactionHelper.RunWrite(doc, $"ZG: tag {targets.Count} element(s) in '{view.Name}'", dryRun, warnings =>
             {
-                var tagIds = new JArray();
-                var skipped = new JArray();
+                var tagIds = new List<long>();
+                var alreadySkipped = new List<TagSkipInfo>();
+                var failed = new List<TagSkipInfo>();
 
                 foreach (Element el in targets)
                 {
                     long eid = RevitCompat.GetIdValue(el.Id);
                     if (!retag && alreadyTagged.Contains(eid))
                     {
-                        skipped.Add(new JObject { ["elementId"] = eid, ["reason"] = "Already tagged in view (pass retag:true to add another)." });
+                        alreadySkipped.Add(new TagSkipInfo(eid, "Already tagged in view (pass retag:true to add another)."));
+                        continue;
+                    }
+
+                    if (el is Room || el is Area || el is Space)
+                    {
+                        if (!(el.Location is LocationPoint lp) || lp.Point == null)
+                        {
+                            string kindLabel = el is Room ? "Room" : (el is Area ? "Area" : "Space");
+                            failed.Add(new TagSkipInfo(eid, $"{kindLabel} is unplaced (no location point)."));
+                            continue;
+                        }
+
+                        XYZ tagPtFt = ComputeTagPointFeet(lp.Point, offsetMm, placement, approxTagW, approxTagH, occupiedBoxesMm);
+                        UV uv = new UV(tagPtFt.X, tagPtFt.Y);
+
+                        try
+                        {
+                            SpatialElementTag createdTag = null;
+                            if (el is Room room)
+                            {
+                                createdTag = doc.Create.NewRoomTag(new LinkElementId(room.Id), uv, view.Id);
+                            }
+                            else if (el is Area area)
+                            {
+                                if (!(view is ViewPlan areaPlan))
+                                {
+                                    failed.Add(new TagSkipInfo(eid, $"Areas can only be tagged in a plan view (target '{view.Name}' is {view.ViewType})."));
+                                    continue;
+                                }
+                                createdTag = doc.Create.NewAreaTag(areaPlan, area, uv);
+                            }
+                            else if (el is Space space)
+                            {
+                                createdTag = doc.Create.NewSpaceTag(space, uv, view);
+                            }
+
+                            if (createdTag == null)
+                            {
+                                failed.Add(new TagSkipInfo(eid, "Revit returned null spatial tag (check loaded Room/Area/Space tag family)."));
+                                continue;
+                            }
+
+                            if (tagSymbol != null)
+                            {
+                                if (!TryApplySpatialTagType(createdTag, tagSymbol, out string typeErr))
+                                {
+                                    doc.Delete(createdTag.Id);
+                                    failed.Add(new TagSkipInfo(eid, typeErr));
+                                    continue;
+                                }
+                            }
+
+                            try { createdTag.HasLeader = addLeader; } catch { }
+                            tagIds.Add(RevitCompat.GetIdValue(createdTag.Id));
+                            alreadyTagged.Add(eid);
+                        }
+                        catch (Exception ex)
+                        {
+                            failed.Add(new TagSkipInfo(eid, ex.Message));
+                        }
                         continue;
                     }
 
                     XYZ anchorFt = GetElementAnchorFeet(el, view);
                     if (anchorFt == null)
                     {
-                        skipped.Add(new JObject { ["elementId"] = eid, ["reason"] = "Element has no bounding box or location in this view." });
+                        failed.Add(new TagSkipInfo(eid, "Element has no bounding box or location in this view."));
                         continue;
                     }
 
-                    double axMm = UnitConverter.FeetToMm(anchorFt.X) + offsetMm.X;
-                    double ayMm = UnitConverter.FeetToMm(anchorFt.Y) + offsetMm.Y;
-                    double azMm = UnitConverter.FeetToMm(anchorFt.Z) + offsetMm.Z;
-
-                    if (placement == "avoid_overlaps")
-                    {
-                        Rect2Mm placedBox = DocumentationMath.FindNonOverlappingTagBox(axMm, ayMm, approxTagW, approxTagH, occupiedBoxesMm, paddingMm: approxTagH * 0.25);
-                        occupiedBoxesMm.Add(placedBox);
-                        axMm = placedBox.CenterX;
-                        ayMm = placedBox.CenterY;
-                    }
-
-                    XYZ tagPtFt = new XYZ(UnitConverter.MmToFeet(axMm), UnitConverter.MmToFeet(ayMm), UnitConverter.MmToFeet(azMm));
+                    XYZ indPtFt = ComputeTagPointFeet(anchorFt, offsetMm, placement, approxTagW, approxTagH, occupiedBoxesMm);
                     try
                     {
                         IndependentTag tag = tagSymbol != null
-                            ? IndependentTag.Create(doc, tagSymbol.Id, view.Id, new Reference(el), addLeader, TagOrientation.Horizontal, tagPtFt)
-                            : IndependentTag.Create(doc, view.Id, new Reference(el), addLeader, TagMode.TM_ADDBY_CATEGORY, TagOrientation.Horizontal, tagPtFt);
+                            ? IndependentTag.Create(doc, tagSymbol.Id, view.Id, new Reference(el), addLeader, TagOrientation.Horizontal, indPtFt)
+                            : IndependentTag.Create(doc, view.Id, new Reference(el), addLeader, TagMode.TM_ADDBY_CATEGORY, TagOrientation.Horizontal, indPtFt);
 
                         if (tag != null)
+                        {
                             tagIds.Add(RevitCompat.GetIdValue(tag.Id));
+                            alreadyTagged.Add(eid);
+                        }
                         else
-                            skipped.Add(new JObject { ["elementId"] = eid, ["reason"] = "Revit returned null tag (check loaded tag family for this category)." });
+                        {
+                            failed.Add(new TagSkipInfo(eid, "Revit returned null tag (check loaded tag family for this category)."));
+                        }
                     }
                     catch (Exception ex)
                     {
-                        skipped.Add(new JObject { ["elementId"] = eid, ["reason"] = ex.Message });
+                        failed.Add(new TagSkipInfo(eid, ex.Message));
                     }
                 }
 
-                return ToolResult.Ok(
-                    $"Created {tagIds.Count} tag(s) in '{view.Name}' ({skipped.Count} skipped).",
-                    new JObject
-                    {
-                        ["ids"] = tagIds,
-                        ["tagIds"] = tagIds,
-                        ["taggedCount"] = tagIds.Count,
-                        ["skippedCount"] = skipped.Count,
-                        ["skipped"] = skipped
-                    },
-                    warnings);
+                return TagBatchEvaluator.BuildResult(view.Name, tagIds, alreadySkipped, failed, warnings);
             });
+        }
+
+        private static XYZ ComputeTagPointFeet(
+            XYZ anchorFt,
+            Vec3Mm offsetMm,
+            string placement,
+            double approxTagW,
+            double approxTagH,
+            List<Rect2Mm> occupiedBoxesMm)
+        {
+            double axMm = UnitConverter.FeetToMm(anchorFt.X) + offsetMm.X;
+            double ayMm = UnitConverter.FeetToMm(anchorFt.Y) + offsetMm.Y;
+            double azMm = UnitConverter.FeetToMm(anchorFt.Z) + offsetMm.Z;
+
+            if (placement == "avoid_overlaps")
+            {
+                Rect2Mm placedBox = DocumentationMath.FindNonOverlappingTagBox(axMm, ayMm, approxTagW, approxTagH, occupiedBoxesMm, paddingMm: approxTagH * 0.25);
+                occupiedBoxesMm.Add(placedBox);
+                axMm = placedBox.CenterX;
+                ayMm = placedBox.CenterY;
+            }
+            else
+            {
+                occupiedBoxesMm.Add(Rect2Mm.FromCenter(axMm, ayMm, approxTagW, approxTagH));
+            }
+
+            return new XYZ(UnitConverter.MmToFeet(axMm), UnitConverter.MmToFeet(ayMm), UnitConverter.MmToFeet(azMm));
+        }
+
+        private static bool TryApplySpatialTagType(SpatialElementTag tag, FamilySymbol tagSymbol, out string error)
+        {
+            error = null;
+            if (tag is RoomTag rt && tagSymbol is RoomTagType rtt)
+            {
+                rt.RoomTagType = rtt;
+                return true;
+            }
+            if (tag is AreaTag at && tagSymbol is AreaTagType att)
+            {
+                at.AreaTagType = att;
+                return true;
+            }
+            if (tag is SpaceTag spt && tagSymbol is SpaceTagType stt)
+            {
+                spt.SpaceTagType = stt;
+                return true;
+            }
+
+            ICollection<ElementId> validTypes = tag.GetValidTypes();
+            if (validTypes != null && validTypes.Contains(tagSymbol.Id))
+            {
+                tag.ChangeTypeId(tagSymbol.Id);
+                return true;
+            }
+
+            error = $"Tag type '{RevitModellingHelpers.FormatTypeLabel(tagSymbol)}' is not valid for {tag.GetType().Name}.";
+            return false;
         }
 
         // =====================================================================

@@ -389,6 +389,47 @@ namespace ZG.Mcp.Core
                 ["additionalProperties"] = false
             });
 
+        public static readonly ToolSchemaSpec TeeInto = new ToolSchemaSpec(
+            name: "tee_into",
+            description: "Split a header pipe/duct and connect a perpendicular branch with a tee (or a takeoff tap without splitting when duct routing prefers taps) in one atomic transaction. Example: {\"headerId\":12345,\"branchPointMm\":[4000,3000,2800],\"size\":\"Ø50\"}",
+            requiredPermission: PermissionProfile.Model,
+            inputSchema: new JObject
+            {
+                ["type"] = "object",
+                ["properties"] = new JObject
+                {
+                    ["document"] = new JObject { ["type"] = "string", ["description"] = "Optional open document title." },
+                    ["headerId"] = new JObject { ["type"] = "integer", ["description"] = "Header Pipe or Duct ElementId to branch off." },
+                    ["branchPointMm"] = Point3Schema("Free end point [x,y,z] in mm of a new perpendicular branch to create (mutually exclusive with branchId)."),
+                    ["branchId"] = new JObject { ["type"] = "integer", ["description"] = "Existing Pipe or Duct ElementId with an open end meeting the header at 90 deg (mutually exclusive with branchPointMm)." },
+                    ["size"] = new JObject { ["type"] = "string", ["description"] = "Optional size for a newly created branch (e.g. 'Ø50', '300x200', '6\"')." },
+                    ["pipeType"] = new JObject { ["type"] = "string", ["description"] = "Optional PipeType name for a new pipe branch." },
+                    ["ductType"] = new JObject { ["type"] = "string", ["description"] = "Optional DuctType name for a new duct branch." },
+                    ["dry_run"] = DryRunProp()
+                },
+                ["required"] = new JArray("headerId"),
+                ["additionalProperties"] = false
+            });
+
+        public static readonly ToolSchemaSpec AssignCircuit = new ToolSchemaSpec(
+            name: "assign_circuit",
+            description: "Create an electrical circuit from elements and optionally assign it to a distribution panel, validating connectors, existing circuits, and voltages first. Example: {\"elementIds\":[12345,12346],\"systemType\":\"Power\",\"panelId\":98765}",
+            requiredPermission: PermissionProfile.Model,
+            inputSchema: new JObject
+            {
+                ["type"] = "object",
+                ["properties"] = new JObject
+                {
+                    ["document"] = new JObject { ["type"] = "string", ["description"] = "Optional open document title." },
+                    ["elementIds"] = IntArraySchema("Electrical element ids to include in the circuit (max 500)."),
+                    ["systemType"] = new JObject { ["type"] = "string", ["description"] = "Electrical system type: Power (default), Data, Telephone, Security, FireAlarm, NurseCall, Controls, Communication." },
+                    ["panelId"] = new JObject { ["type"] = "integer", ["description"] = "Optional panel (Electrical Equipment FamilyInstance) ElementId to assign the circuit to." },
+                    ["dry_run"] = DryRunProp()
+                },
+                ["required"] = new JArray("elementIds"),
+                ["additionalProperties"] = false
+            });
+
         public static IReadOnlyList<ToolSchemaSpec> All { get; } = new[]
         {
             CreatePipes,
@@ -397,6 +438,8 @@ namespace ZG.Mcp.Core
             CreateConduits,
             ConnectElements,
             Disconnect,
+            TeeInto,
+            AssignCircuit,
             PlaceMepEquipment,
             PlaceFixtures,
             PlaceTerminals,

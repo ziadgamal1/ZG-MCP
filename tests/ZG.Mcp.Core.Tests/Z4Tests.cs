@@ -14,7 +14,7 @@ namespace ZG.Mcp.Core.Tests
         [Fact]
         public void AllZ4ToolSchemas_AreValidWithExpectedPermissions()
         {
-            Assert.Equal(10, Z4ToolSchemas.All.Count);
+            Assert.Equal(11, Z4ToolSchemas.All.Count);
             var readOnly = new HashSet<string> { "list_sheets", "export_schedule_csv" };
 
             foreach (ToolSchemaSpec spec in Z4ToolSchemas.All)

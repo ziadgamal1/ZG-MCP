@@ -100,6 +100,29 @@ namespace ZG.Mcp.Core
         public double SpacingMm { get; set; }
     }
 
+    public sealed class OpenConnectorInfo
+    {
+        public int ConnectorId { get; }
+        public Vec3Mm Direction { get; }
+
+        public OpenConnectorInfo(int connectorId, Vec3Mm direction)
+        {
+            ConnectorId = connectorId;
+            Direction = direction;
+        }
+    }
+
+    public sealed class TeePlanResult
+    {
+        public Vec3Mm FootPointMm { get; set; }
+        public Vec3Mm BranchStartMm { get; set; }
+        public Vec3Mm BranchEndMm { get; set; }
+        public double BranchAngleDeg { get; set; }
+        public double DistToHeaderStartMm { get; set; }
+        public double DistToHeaderEndMm { get; set; }
+        public double HeaderLengthMm { get; set; }
+    }
+
     public readonly struct IntervalMm
     {
         public double Start { get; }
@@ -137,6 +160,8 @@ namespace ZG.Mcp.Core
         };
 
         public const double AxisSnapThresholdMm = 25.0;
+        public const double DoubleBackTurnThresholdDeg = 105.0;
+        public const double DefaultMaxTeeAngleDeviationDeg = 5.0;
         private const double MmPerInch = 25.4;
 
         private enum ParsedUnitKind
@@ -565,7 +590,9 @@ namespace ZG.Mcp.Core
             double minElbowLegMm = 0.0,
             MepSizeSpec size = null,
             Vec3Mm? startDirection = null,
-            Vec3Mm? endDirection = null)
+            Vec3Mm? endDirection = null,
+            IReadOnlyList<OpenConnectorInfo> startOtherOpenConnectors = null,
+            IReadOnlyList<OpenConnectorInfo> endOtherOpenConnectors = null)
         {
             plan = null;
             error = null;
@@ -659,6 +686,8 @@ namespace ZG.Mcp.Core
                 ? new List<BboxMm>()
                 : obstacles.Where(b => b != null).Select(b => ViewMath.ExpandBbox(b, clearanceMm)).ToList();
 
+            bool hasDoubleBack = false;
+            string firstDoubleBackError = null;
             bool hasElbowRejection = false;
             double bestRejectedShortfall = double.MaxValue;
             double rejectedAvailableMm = 0.0;
@@ -669,6 +698,20 @@ namespace ZG.Mcp.Core
             foreach (var (strategy, pts) in candidates)
             {
                 if (pts.Count < 2 || pts.Count > 4) continue; // at most 3 legs
+
+                if (!CheckCandidateDoubleBack(
+                    pts,
+                    startDirection,
+                    endDirection,
+                    startOtherOpenConnectors,
+                    endOtherOpenConnectors,
+                    out string doubleBackErr))
+                {
+                    hasDoubleBack = true;
+                    if (firstDoubleBackError == null)
+                        firstDoubleBackError = doubleBackErr;
+                    continue;
+                }
 
                 if (!EvaluateCandidateElbowRoom(
                     pts,
@@ -733,8 +776,295 @@ namespace ZG.Mcp.Core
                 return false;
             }
 
+            if (!anyBlockedByObstacle && hasDoubleBack && !string.IsNullOrEmpty(firstDoubleBackError))
+            {
+                error = firstDoubleBackError;
+                return false;
+            }
+
             error = $"All orthogonal 3-leg candidate routes between start and end collide with existing elements (clearance {clearanceMm} mm).";
             return false;
+        }
+
+        public static OpenConnectorInfo FindOppositeOpenConnector(
+            IReadOnlyList<OpenConnectorInfo> openConnectors,
+            int excludeConnectorId,
+            Vec3Mm desiredOutwardDirection)
+        {
+            if (openConnectors == null || openConnectors.Count == 0)
+                return null;
+
+            double dLen = Math.Sqrt(
+                desiredOutwardDirection.X * desiredOutwardDirection.X +
+                desiredOutwardDirection.Y * desiredOutwardDirection.Y +
+                desiredOutwardDirection.Z * desiredOutwardDirection.Z);
+            if (dLen < 1e-6)
+                return null;
+
+            double ux = desiredOutwardDirection.X / dLen;
+            double uy = desiredOutwardDirection.Y / dLen;
+            double uz = desiredOutwardDirection.Z / dLen;
+
+            OpenConnectorInfo best = null;
+            double bestDot = 0.1; // must face meaningfully toward desired direction (< ~84 deg)
+
+            foreach (OpenConnectorInfo c in openConnectors)
+            {
+                if (c == null || c.ConnectorId == excludeConnectorId) continue;
+                double cLen = Math.Sqrt(c.Direction.X * c.Direction.X + c.Direction.Y * c.Direction.Y + c.Direction.Z * c.Direction.Z);
+                if (cLen < 1e-6) continue;
+                double dot = (c.Direction.X * ux + c.Direction.Y * uy + c.Direction.Z * uz) / cLen;
+                if (dot > bestDot)
+                {
+                    bestDot = dot;
+                    best = c;
+                }
+            }
+
+            return best;
+        }
+
+        private static bool CheckCandidateDoubleBack(
+            List<Vec3Mm> pts,
+            Vec3Mm? startDirection,
+            Vec3Mm? endDirection,
+            IReadOnlyList<OpenConnectorInfo> startOtherOpenConnectors,
+            IReadOnlyList<OpenConnectorInfo> endOtherOpenConnectors,
+            out string error)
+        {
+            error = null;
+            int legCount = pts.Count - 1;
+            Vec3Mm firstLegDir = Normalize(pts[1], pts[0]);
+            Vec3Mm lastLegDir = Normalize(pts[legCount], pts[legCount - 1]);
+
+            double startAngle = ComputePortTurnAngleDeg(startDirection, firstLegDir, isStartPort: true);
+            if (startAngle > DoubleBackTurnThresholdDeg)
+            {
+                OpenConnectorInfo alt = FindOppositeOpenConnector(startOtherOpenConnectors, excludeConnectorId: int.MinValue, firstLegDir);
+                string hint = alt != null
+                    ? $" Open connector {alt.ConnectorId} faces the route direction [{Math.Round(alt.Direction.X, 2)}, {Math.Round(alt.Direction.Y, 2)}, {Math.Round(alt.Direction.Z, 2)}] (pass fromConnector: {alt.ConnectorId})."
+                    : " No other open connector on the start element faces the route direction.";
+                error = $"Route first leg doubles back into the start element (turn {Math.Round(startAngle, 1)} deg from start connector outward direction).{hint}";
+                return false;
+            }
+
+            double endAngle = ComputePortTurnAngleDeg(endDirection, lastLegDir, isStartPort: false);
+            if (endAngle > DoubleBackTurnThresholdDeg)
+            {
+                // Arrival direction into the end element is lastLegDir, so the end connector should face -lastLegDir.
+                OpenConnectorInfo alt = FindOppositeOpenConnector(endOtherOpenConnectors, excludeConnectorId: int.MinValue, Negate(lastLegDir));
+                string hint = alt != null
+                    ? $" Open connector {alt.ConnectorId} faces the incoming route [{Math.Round(alt.Direction.X, 2)}, {Math.Round(alt.Direction.Y, 2)}, {Math.Round(alt.Direction.Z, 2)}] (pass toConnector: {alt.ConnectorId})."
+                    : " No other open connector on the end element faces the incoming route.";
+                error = $"Route last leg doubles back into the end element (turn {Math.Round(endAngle, 1)} deg from end connector outward direction).{hint}";
+                return false;
+            }
+
+            return true;
+        }
+
+        /// <summary>
+        /// Plans a perpendicular tee/tap branch from a free branch end point onto a linear header segment.
+        /// Refuses foot points outside the header or too close to a header end or existing fitting.
+        /// </summary>
+        public static bool TryPlanTeeFromPoint(
+            Vec3Mm headerStartMm,
+            Vec3Mm headerEndMm,
+            double headerNominalSizeMm,
+            bool startHasFitting,
+            bool endHasFitting,
+            Vec3Mm branchPointMm,
+            double branchNominalSizeMm,
+            out TeePlanResult plan,
+            out string error)
+        {
+            plan = null;
+            error = null;
+
+            double headerLen = Distance3D(headerStartMm, headerEndMm);
+            if (headerLen < ModellingMath.MinEdgeLengthMm)
+            {
+                error = $"Header segment is too short ({Math.Round(headerLen, 1)} mm).";
+                return false;
+            }
+
+            Vec3Mm hDir = Normalize(headerEndMm, headerStartMm);
+            double vx = branchPointMm.X - headerStartMm.X;
+            double vy = branchPointMm.Y - headerStartMm.Y;
+            double vz = branchPointMm.Z - headerStartMm.Z;
+            double projDist = vx * hDir.X + vy * hDir.Y + vz * hDir.Z;
+
+            var foot = new Vec3Mm(
+                headerStartMm.X + hDir.X * projDist,
+                headerStartMm.Y + hDir.Y * projDist,
+                headerStartMm.Z + hDir.Z * projDist);
+
+            double branchLen = Distance3D(foot, branchPointMm);
+            double minBranchLen = Math.Max(AxisSnapThresholdMm, (headerNominalSizeMm + branchNominalSizeMm) * 0.5);
+            if (branchLen < minBranchLen - 1e-3)
+            {
+                error = $"branchPointMm is only {Math.Round(branchLen, 1)} mm from the header centerline (minimum {Math.Round(minBranchLen, 1)} mm needed for a tee/tap branch).";
+                return false;
+            }
+
+            if (!ValidateTeeFootClearance(projDist, headerLen, headerNominalSizeMm, branchNominalSizeMm, startHasFitting, endHasFitting, out error))
+                return false;
+
+            plan = new TeePlanResult
+            {
+                FootPointMm = foot,
+                BranchStartMm = foot,
+                BranchEndMm = branchPointMm,
+                BranchAngleDeg = 90.0,
+                DistToHeaderStartMm = Math.Round(projDist, 2),
+                DistToHeaderEndMm = Math.Round(headerLen - projDist, 2),
+                HeaderLengthMm = Math.Round(headerLen, 2)
+            };
+            return true;
+        }
+
+        /// <summary>
+        /// Plans a tee/tap connection from an existing branch pipe/duct onto a linear header segment.
+        /// Validates 90-degree angle within maxAngleDeviationDeg, coplanarity, and end/fitting free length.
+        /// </summary>
+        public static bool TryPlanTeeFromBranch(
+            Vec3Mm headerStartMm,
+            Vec3Mm headerEndMm,
+            double headerSizeMm,
+            bool startHasFitting,
+            bool endHasFitting,
+            Vec3Mm branchNearEndMm,
+            Vec3Mm branchFarEndMm,
+            double branchSizeMm,
+            out TeePlanResult plan,
+            out string error,
+            double maxAngleDeviationDeg = DefaultMaxTeeAngleDeviationDeg)
+        {
+            plan = null;
+            error = null;
+
+            double headerLen = Distance3D(headerStartMm, headerEndMm);
+            if (headerLen < ModellingMath.MinEdgeLengthMm)
+            {
+                error = $"Header segment is too short ({Math.Round(headerLen, 1)} mm).";
+                return false;
+            }
+
+            double branchLen = Distance3D(branchNearEndMm, branchFarEndMm);
+            if (branchLen < ModellingMath.MinEdgeLengthMm)
+            {
+                error = $"Branch segment is too short ({Math.Round(branchLen, 1)} mm).";
+                return false;
+            }
+
+            Vec3Mm hDir = Normalize(headerEndMm, headerStartMm);
+            Vec3Mm bDir = Normalize(branchFarEndMm, branchNearEndMm);
+
+            double absDot = Clamp(Math.Abs(hDir.X * bDir.X + hDir.Y * bDir.Y + hDir.Z * bDir.Z), 0.0, 1.0);
+            double angleDeg = Math.Round(UnitConverter.RadiansToDegrees(Math.Acos(absDot), 3), 2);
+            double deviationDeg = Math.Round(Math.Abs(90.0 - angleDeg), 2);
+            if (deviationDeg > maxAngleDeviationDeg + 1e-6)
+            {
+                error = $"Branch meets header at {angleDeg} deg (off 90 deg by {deviationDeg} deg; allowed 90 deg +/- {maxAngleDeviationDeg} deg).";
+                return false;
+            }
+
+            // Closest points between infinite header line (headerStart + s*hDir) and infinite branch line (branchNear + u*bDir)
+            double rx = headerStartMm.X - branchNearEndMm.X;
+            double ry = headerStartMm.Y - branchNearEndMm.Y;
+            double rz = headerStartMm.Z - branchNearEndMm.Z;
+            double b = hDir.X * bDir.X + hDir.Y * bDir.Y + hDir.Z * bDir.Z;
+            double d = hDir.X * rx + hDir.Y * ry + hDir.Z * rz;
+            double e = bDir.X * rx + bDir.Y * ry + bDir.Z * rz;
+            double denom = 1.0 - b * b;
+            if (denom < 1e-6)
+            {
+                error = "Branch is parallel to the header and cannot form a 90-degree tee.";
+                return false;
+            }
+
+            double s = (b * e - d) / denom;
+            double u = (e - b * d) / denom;
+
+            var footOnHeader = new Vec3Mm(
+                headerStartMm.X + hDir.X * s,
+                headerStartMm.Y + hDir.Y * s,
+                headerStartMm.Z + hDir.Z * s);
+            var closestOnBranch = new Vec3Mm(
+                branchNearEndMm.X + bDir.X * u,
+                branchNearEndMm.Y + bDir.Y * u,
+                branchNearEndMm.Z + bDir.Z * u);
+
+            double skewMm = Distance3D(footOnHeader, closestOnBranch);
+            double maxSkewMm = 5.0;
+            if (skewMm > maxSkewMm)
+            {
+                error = $"Branch centerline misses the header centerline by {Math.Round(skewMm, 1)} mm (maximum allowed offset is {maxSkewMm} mm).";
+                return false;
+            }
+
+            // Ensure the branch open end isn't past the header on the far side (crossing through)
+            if (u > branchLen - AxisSnapThresholdMm)
+            {
+                error = "Branch segment does not approach the header from its open end.";
+                return false;
+            }
+
+            if (!ValidateTeeFootClearance(s, headerLen, headerSizeMm, branchSizeMm, startHasFitting, endHasFitting, out error))
+                return false;
+
+            plan = new TeePlanResult
+            {
+                FootPointMm = footOnHeader,
+                BranchStartMm = footOnHeader,
+                BranchEndMm = branchFarEndMm,
+                BranchAngleDeg = angleDeg,
+                DistToHeaderStartMm = Math.Round(s, 2),
+                DistToHeaderEndMm = Math.Round(headerLen - s, 2),
+                HeaderLengthMm = Math.Round(headerLen, 2)
+            };
+            return true;
+        }
+
+        private static bool ValidateTeeFootClearance(
+            double distFromStartMm,
+            double headerLenMm,
+            double headerSizeMm,
+            double branchSizeMm,
+            bool startHasFitting,
+            bool endHasFitting,
+            out string error)
+        {
+            error = null;
+            if (distFromStartMm <= 0.0 || distFromStartMm >= headerLenMm)
+            {
+                double overshoot = distFromStartMm <= 0.0 ? -distFromStartMm : distFromStartMm - headerLenMm;
+                string side = distFromStartMm <= 0.0 ? "start" : "end";
+                error = $"Branch foot point falls {Math.Round(overshoot, 1)} mm past the header {side} (header length {Math.Round(headerLenMm, 1)} mm).";
+                return false;
+            }
+
+            double distFromEndMm = headerLenMm - distFromStartMm;
+            double baseMinClearance = Math.Max(100.0, headerSizeMm * 0.75 + branchSizeMm * 0.75);
+            double fittingAllowance = Math.Max(50.0, headerSizeMm * 0.5);
+            double minStart = baseMinClearance + (startHasFitting ? fittingAllowance : 0.0);
+            double minEnd = baseMinClearance + (endHasFitting ? fittingAllowance : 0.0);
+
+            if (distFromStartMm < minStart - 1e-3)
+            {
+                string target = startHasFitting ? "existing fitting at header start" : "header start";
+                error = $"Branch foot point is too close to {target}: only {Math.Round(distFromStartMm, 1)} mm free length available, minimum {Math.Round(minStart, 1)} mm required.";
+                return false;
+            }
+
+            if (distFromEndMm < minEnd - 1e-3)
+            {
+                string target = endHasFitting ? "existing fitting at header end" : "header end";
+                error = $"Branch foot point is too close to {target}: only {Math.Round(distFromEndMm, 1)} mm free length available, minimum {Math.Round(minEnd, 1)} mm required.";
+                return false;
+            }
+
+            return true;
         }
 
         private static bool EvaluateCandidateElbowRoom(

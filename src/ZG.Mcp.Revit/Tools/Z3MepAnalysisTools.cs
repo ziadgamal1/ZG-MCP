@@ -370,7 +370,11 @@ namespace ZG.Mcp.Revit.Tools
             // Collect nearby obstacle bounding boxes inside the search corridor (excluding endpoints).
             List<BboxMm> obstacles = CollectCorridorObstacles(doc, startMm, endMm, clearanceMm + 500.0, fromId.Value, toId.Value);
 
-            // Final plan uses resolved size and both endpoint connector directions for elbow takeoff checks.
+            // Collect other open connectors on start/end elements so a double-back refusal can suggest the opposite port.
+            List<OpenConnectorInfo> startOtherOpen = CollectOtherOpenConnectors(eFrom, cFrom.Id);
+            List<OpenConnectorInfo> endOtherOpen = CollectOtherOpenConnectors(eTo, cTo.Id);
+
+            // Final plan uses resolved size and both endpoint connector directions for elbow takeoff and double-back checks.
             if (!MepMath.TryPlanOrthogonalRoute(
                 startMm,
                 endMm,
@@ -381,12 +385,21 @@ namespace ZG.Mcp.Revit.Tools
                 out string planErr,
                 size: size,
                 startDirection: startDir,
-                endDirection: endDir))
+                endDirection: endDir,
+                startOtherOpenConnectors: startOtherOpen,
+                endOtherOpenConnectors: endOtherOpen))
             {
                 bool isObstacleError = planErr != null && planErr.IndexOf("collide", StringComparison.OrdinalIgnoreCase) >= 0;
-                return isObstacleError
-                    ? ToolResult.Error("NO_CLEAR_ROUTE", planErr, "Try switching 'order' between xy_first and z_first, reducing clearanceMm, or routing manually with create_pipes/create_ducts.")
-                    : ToolResult.Error("INVALID_GEOMETRY", planErr, "Check endpoint spacing or connect close ends directly with connect_elements.");
+                bool isDoubleBack = planErr != null && planErr.IndexOf("double", StringComparison.OrdinalIgnoreCase) >= 0;
+                if (isObstacleError)
+                {
+                    return ToolResult.Error("NO_CLEAR_ROUTE", planErr, "Try switching 'order' between xy_first and z_first, reducing clearanceMm, or routing manually with create_pipes/create_ducts.");
+                }
+
+                string fix = isDoubleBack
+                    ? "Select the open connector facing the route direction (see connector id in message) or route around the element manually."
+                    : "Check endpoint spacing or connect close ends directly with connect_elements.";
+                return ToolResult.Error("INVALID_GEOMETRY", planErr, fix);
             }
 
             if (!MepMath.TryAnalyzeRoutePolyline(plan.PointsMm, null, out RouteAnalysisResult analysis, out string routeErr))
@@ -627,6 +640,20 @@ namespace ZG.Mcp.Revit.Tools
             {
                 return null;
             }
+        }
+
+        private static List<OpenConnectorInfo> CollectOtherOpenConnectors(Element el, int excludeConnectorId)
+        {
+            var result = new List<OpenConnectorInfo>();
+            if (el == null) return result;
+            foreach (Connector c in MepHelpers.GetConnectors(el))
+            {
+                if (c == null || c.IsConnected || c.Id == excludeConnectorId) continue;
+                Vec3Mm? dir = TryGetConnectorDirection(c);
+                if (dir.HasValue)
+                    result.Add(new OpenConnectorInfo(c.Id, dir.Value));
+            }
+            return result;
         }
 
         private static MepSizeSpec ExtractSizeFromConnector(Connector c)

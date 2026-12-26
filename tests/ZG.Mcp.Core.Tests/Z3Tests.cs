@@ -14,7 +14,7 @@ namespace ZG.Mcp.Core.Tests
         [Fact]
         public void AllZ3ToolSchemas_AreValidWithExpectedPermissions()
         {
-            Assert.Equal(15, Z3ToolSchemas.All.Count);
+            Assert.Equal(17, Z3ToolSchemas.All.Count);
             var readOnly = new HashSet<string> { "trace_system", "disconnected_ends" };
 
             foreach (ToolSchemaSpec spec in Z3ToolSchemas.All)

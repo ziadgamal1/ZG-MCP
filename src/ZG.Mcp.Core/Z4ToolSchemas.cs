@@ -164,6 +164,26 @@ namespace ZG.Mcp.Core
                 ["additionalProperties"] = false
             });
 
+        public static readonly ToolSchemaSpec CreateRoomTags = new ToolSchemaSpec(
+            name: "create_room_tags",
+            description: "Create room tags in a view for specific roomIds or all placed rooms visible in that view, skipping already-tagged rooms unless retag:true. Example: {\"viewName\":\"Level 1\",\"retag\":false}",
+            requiredPermission: PermissionProfile.Document,
+            inputSchema: new JObject
+            {
+                ["type"] = "object",
+                ["properties"] = new JObject
+                {
+                    ["document"] = new JObject { ["type"] = "string", ["description"] = "Optional open document title." },
+                    ["viewId"] = new JObject { ["type"] = "integer", ["description"] = "Target view id (defaults to active view)." },
+                    ["viewName"] = new JObject { ["type"] = "string", ["description"] = "Target view name (defaults to active view)." },
+                    ["roomIds"] = IntArraySchema("Optional explicit Room element ids to tag (defaults to all placed rooms visible in the view)."),
+                    ["tagType"] = new JObject { ["type"] = "string", ["description"] = "Optional RoomTagType ('Family: Type' or Type name)." },
+                    ["retag"] = new JObject { ["type"] = "boolean", ["description"] = "If true, tag even if a room is already tagged in this view (default false)." },
+                    ["dry_run"] = DryRunProp()
+                },
+                ["additionalProperties"] = false
+            });
+
         public static readonly ToolSchemaSpec DimensionElements = new ToolSchemaSpec(
             name: "dimension_elements",
             description: "Create a continuous dimension string in a view across grids, wall faces/centerlines, or element centers along a direction with offset (mm). Example: {\"elementIds\":[101,102,103],\"direction\":[1,0,0],\"offsetMm\":1000}",
@@ -367,6 +387,7 @@ namespace ZG.Mcp.Core
             PlaceViewsOnSheet,
             ListSheets,
             TagElements,
+            CreateRoomTags,
             DimensionElements,
             CreateTextNote,
             RevisionCloud,

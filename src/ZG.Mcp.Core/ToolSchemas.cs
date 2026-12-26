@@ -170,6 +170,7 @@ namespace ZG.Mcp.Core
                     ["cropActive"] = new JObject { ["type"] = "boolean", ["description"] = "Enable/disable crop box." },
                     ["cropVisible"] = new JObject { ["type"] = "boolean", ["description"] = "Show/hide crop region boundary." },
                     ["annotationCrop"] = new JObject { ["type"] = "boolean", ["description"] = "Enable/disable annotation crop." },
+                    ["detachScopeBox"] = new JObject { ["type"] = "boolean", ["description"] = "If true, detach any assigned Scope Box from the view before cropping (default false)." },
                     ["dry_run"] = new JObject { ["type"] = "boolean", ["description"] = "If true, preview and roll back (default false)." }
                 },
                 ["additionalProperties"] = false

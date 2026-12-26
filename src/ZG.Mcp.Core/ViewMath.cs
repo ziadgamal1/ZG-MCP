@@ -64,12 +64,162 @@ namespace ZG.Mcp.Core
         public string SuggestedName { get; set; }
     }
 
+    public sealed class AffineFrameMm
+    {
+        public Vec3Mm OriginMm { get; }
+        public Vec3Mm BasisX { get; }
+        public Vec3Mm BasisY { get; }
+        public Vec3Mm BasisZ { get; }
+
+        public static AffineFrameMm Identity { get; } = new AffineFrameMm(
+            new Vec3Mm(0, 0, 0),
+            new Vec3Mm(1, 0, 0),
+            new Vec3Mm(0, 1, 0),
+            new Vec3Mm(0, 0, 1));
+
+        public AffineFrameMm(Vec3Mm originMm, Vec3Mm basisX, Vec3Mm basisY, Vec3Mm basisZ)
+        {
+            OriginMm = originMm;
+            BasisX = basisX;
+            BasisY = basisY;
+            BasisZ = basisZ;
+        }
+
+        public Vec3Mm ToWorld(Vec3Mm local)
+        {
+            return new Vec3Mm(
+                OriginMm.X + local.X * BasisX.X + local.Y * BasisY.X + local.Z * BasisZ.X,
+                OriginMm.Y + local.X * BasisX.Y + local.Y * BasisY.Y + local.Z * BasisZ.Y,
+                OriginMm.Z + local.X * BasisX.Z + local.Y * BasisY.Z + local.Z * BasisZ.Z);
+        }
+
+        public Vec3Mm ToLocal(Vec3Mm world)
+        {
+            double dx = world.X - OriginMm.X;
+            double dy = world.Y - OriginMm.Y;
+            double dz = world.Z - OriginMm.Z;
+
+            // Solve M * local = d using Cramer's rule so non-unit or skewed affine frames work too.
+            double a00 = BasisX.X, a01 = BasisY.X, a02 = BasisZ.X;
+            double a10 = BasisX.Y, a11 = BasisY.Y, a12 = BasisZ.Y;
+            double a20 = BasisX.Z, a21 = BasisY.Z, a22 = BasisZ.Z;
+
+            double det = a00 * (a11 * a22 - a12 * a21)
+                       - a01 * (a10 * a22 - a12 * a20)
+                       + a02 * (a10 * a21 - a11 * a20);
+
+            if (Math.Abs(det) < 1e-12)
+            {
+                return new Vec3Mm(
+                    dx * BasisX.X + dy * BasisX.Y + dz * BasisX.Z,
+                    dx * BasisY.X + dy * BasisY.Y + dz * BasisY.Z,
+                    dx * BasisZ.X + dy * BasisZ.Y + dz * BasisZ.Z);
+            }
+
+            double invDet = 1.0 / det;
+            double lx = (dx * (a11 * a22 - a12 * a21) - a01 * (dy * a22 - a12 * dz) + a02 * (dy * a21 - a11 * dz)) * invDet;
+            double ly = (a00 * (dy * a22 - a12 * dz) - dx * (a10 * a22 - a12 * a20) + a02 * (a10 * dz - dy * a20)) * invDet;
+            double lz = (a00 * (a11 * dz - dy * a21) - a01 * (a10 * dz - dy * a20) + dx * (a10 * a21 - a11 * a20)) * invDet;
+            return new Vec3Mm(lx, ly, lz);
+        }
+    }
+
     public static class ViewMath
     {
         public const double DefaultSectionDepthMm = 3000.0;
         public const double DefaultSectionHeightMm = 4000.0;
         public const double DefaultSectionBottomOffsetMm = -500.0;
         public const double DefaultPaddingMm = 500.0;
+        public const double CropCompareToleranceMm = 5.0;
+
+        /// <summary>
+        /// Transforms all 8 corners of a world-space bounding box into a view's local frame (mm).
+        /// </summary>
+        public static BboxMm TransformWorldBoxToViewLocal(BboxMm worldBox, AffineFrameMm viewToWorld)
+        {
+            if (worldBox == null) throw new ArgumentNullException(nameof(worldBox));
+            AffineFrameMm frame = viewToWorld ?? AffineFrameMm.Identity;
+            return TransformBoxCorners(worldBox, frame.ToLocal);
+        }
+
+        /// <summary>
+        /// Transforms all 8 corners of a view-local bounding box into world coordinates (mm).
+        /// </summary>
+        public static BboxMm TransformViewBoxToWorld(BboxMm localBox, AffineFrameMm viewToWorld)
+        {
+            if (localBox == null) throw new ArgumentNullException(nameof(localBox));
+            AffineFrameMm frame = viewToWorld ?? AffineFrameMm.Identity;
+            return TransformBoxCorners(localBox, frame.ToWorld);
+        }
+
+        /// <summary>
+        /// Verifies that an actual regenerated crop box matches the requested view-local XY bounds
+        /// within toleranceMm (default 5 mm), even if Revit shifted the crop transform origin.
+        /// </summary>
+        public static bool TryVerifyCropMatch(
+            BboxMm requestedLocalXy,
+            AffineFrameMm requestedFrame,
+            BboxMm actualLocal,
+            AffineFrameMm actualFrame,
+            double toleranceMm,
+            out double maxDiffMm,
+            out string error)
+        {
+            maxDiffMm = 0.0;
+            error = null;
+
+            if (requestedLocalXy == null || actualLocal == null)
+            {
+                error = "Crop box could not be read back after regeneration.";
+                return false;
+            }
+
+            AffineFrameMm reqF = requestedFrame ?? AffineFrameMm.Identity;
+            AffineFrameMm actF = actualFrame ?? AffineFrameMm.Identity;
+
+            BboxMm actualInReqFrame = TransformBoxCorners(actualLocal, p => reqF.ToLocal(actF.ToWorld(p)));
+
+            double dMinX = Math.Abs(actualInReqFrame.Min.X - requestedLocalXy.Min.X);
+            double dMinY = Math.Abs(actualInReqFrame.Min.Y - requestedLocalXy.Min.Y);
+            double dMaxX = Math.Abs(actualInReqFrame.Max.X - requestedLocalXy.Max.X);
+            double dMaxY = Math.Abs(actualInReqFrame.Max.Y - requestedLocalXy.Max.Y);
+
+            maxDiffMm = Math.Round(Math.Max(Math.Max(dMinX, dMinY), Math.Max(dMaxX, dMaxY)), 2);
+            if (maxDiffMm > toleranceMm + 1e-6)
+            {
+                error = $"View crop did not match requested bounds after regeneration (max difference {maxDiffMm} mm > {toleranceMm} mm tolerance). " +
+                        $"Requested view XY: [{Math.Round(requestedLocalXy.Min.X, 1)}, {Math.Round(requestedLocalXy.Min.Y, 1)}]..[{Math.Round(requestedLocalXy.Max.X, 1)}, {Math.Round(requestedLocalXy.Max.Y, 1)}] mm; " +
+                        $"actual: [{Math.Round(actualInReqFrame.Min.X, 1)}, {Math.Round(actualInReqFrame.Min.Y, 1)}]..[{Math.Round(actualInReqFrame.Max.X, 1)}, {Math.Round(actualInReqFrame.Max.Y, 1)}] mm.";
+                return false;
+            }
+
+            return true;
+        }
+
+        private static BboxMm TransformBoxCorners(BboxMm box, Func<Vec3Mm, Vec3Mm> map)
+        {
+            double[] xs = { box.Min.X, box.Max.X };
+            double[] ys = { box.Min.Y, box.Max.Y };
+            double[] zs = { box.Min.Z, box.Max.Z };
+
+            double minX = double.PositiveInfinity, minY = double.PositiveInfinity, minZ = double.PositiveInfinity;
+            double maxX = double.NegativeInfinity, maxY = double.NegativeInfinity, maxZ = double.NegativeInfinity;
+
+            for (int ix = 0; ix < 2; ix++)
+            for (int iy = 0; iy < 2; iy++)
+            for (int iz = 0; iz < 2; iz++)
+            {
+                Vec3Mm p = map(new Vec3Mm(xs[ix], ys[iy], zs[iz]));
+                if (p.X < minX) minX = p.X;
+                if (p.Y < minY) minY = p.Y;
+                if (p.Z < minZ) minZ = p.Z;
+                if (p.X > maxX) maxX = p.X;
+                if (p.Y > maxY) maxY = p.Y;
+                if (p.Z > maxZ) maxZ = p.Z;
+            }
+
+            return new BboxMm(new Vec3Mm(minX, minY, minZ), new Vec3Mm(maxX, maxY, maxZ));
+        }
 
         /// <summary>
         /// Computes a right-handed section box in mm from two 3D cut-line endpoints in mm.

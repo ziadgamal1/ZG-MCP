@@ -178,6 +178,16 @@ namespace ZG.Mcp.Core
         ITransactionGroupHandle CreateTransactionGroup(string groupName);
     }
 
+    public interface IEditScopeHandle : IDisposable
+    {
+        bool IsActive { get; }
+        long Start();
+        string Commit();
+        void Cancel();
+        IReadOnlyList<CapturedFailure> CapturedErrors { get; }
+        IReadOnlyList<string> CapturedWarnings { get; }
+    }
+
     /// <summary>
     /// Pure transaction lifecycle coordinator: owns each transaction before configuring failure handling,
     /// verifies group start/rollback statuses for dry runs, and distinguishes Commit Pending from RollBack.
@@ -262,6 +272,176 @@ namespace ZG.Mcp.Core
             }
 
             return ExecuteWriteTransaction(host, transactionName, dryRun: false, action);
+        }
+
+        /// <summary>
+        /// Runs work inside a Revit EditScope (such as StairsEditScope) plus an inner failure-protected
+        /// transaction. Both inner commit and scope commit route failures through IFailuresPreprocessor.
+        /// Any error, exception, or dry_run cancels the entire scope so nothing persists.
+        /// </summary>
+        public static ToolResult RunInEditScope(
+            ITransactionHost host,
+            IEditScopeHandle scope,
+            string scopeName,
+            bool dryRun,
+            Func<long, List<string>, ToolResult> action)
+        {
+            if (scope == null)
+                return ToolResult.Error("TOOL_ERROR", "Edit scope handle was null.", "Internal error.");
+
+            var toolWarnings = new List<string>();
+            var mergedWarnings = new List<string>();
+            ToolResult result;
+
+            using (scope)
+            {
+                long elementId;
+                try
+                {
+                    elementId = scope.Start();
+                    if (elementId <= 0)
+                    {
+                        if (scope.IsActive) scope.Cancel();
+                        return ToolResult.Error(
+                            "TRANSACTION_FAILED",
+                            $"Revit did not start edit scope '{scopeName}'.",
+                            "Finish any active Revit edit mode or command and retry.");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    if (scope.IsActive)
+                    {
+                        try { scope.Cancel(); } catch { }
+                    }
+                    return ToolResult.Error("TRANSACTION_FAILED", $"Failed to start edit scope '{scopeName}': {ex.Message}", "Finish any active Revit edit mode and retry.");
+                }
+
+                // Inner transaction inside the active EditScope
+                IReadOnlyList<string> innerCapturedWarnings;
+                using (ITransactionHandle tx = host.CreateTransaction(scopeName))
+                {
+                    try
+                    {
+                        string startStatus = tx.Start();
+                        if (!string.Equals(startStatus, "Started", StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (scope.IsActive) scope.Cancel();
+                            return ToolResult.Error(
+                                "TRANSACTION_FAILED",
+                                $"Revit did not start inner transaction for '{scopeName}' (status: {startStatus}).",
+                                "Nothing was changed in the model. Finish any active command and retry.");
+                        }
+
+                        tx.ConfigureFailureHandling();
+                        result = action(elementId, toolWarnings);
+                    }
+                    catch (Exception ex)
+                    {
+                        if (tx.IsStarted) { try { tx.RollBack(); } catch { } }
+                        if (scope.IsActive) { try { scope.Cancel(); } catch { } }
+                        return ToolResult.Error("TOOL_ERROR", ex.Message, "Nothing was changed in the model. Check arguments and Revit model state.");
+                    }
+
+                    if (result == null)
+                    {
+                        if (tx.IsStarted) tx.RollBack();
+                        if (scope.IsActive) scope.Cancel();
+                        return ToolResult.Error("TOOL_ERROR", "Edit scope tool returned null result.", "Check Activity Log.");
+                    }
+
+                    if (!result.IsOk)
+                    {
+                        if (tx.IsStarted) tx.RollBack();
+                        if (scope.IsActive) scope.Cancel();
+                        return result;
+                    }
+
+                    string commitStatus = tx.Commit();
+                    if (!string.Equals(commitStatus, "Committed", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (scope.IsActive) scope.Cancel();
+                        return RevitFailureHelper.BuildCommitFailureResult(
+                            scopeName,
+                            commitStatus,
+                            tx.CapturedErrors,
+                            tx.CapturedWarnings);
+                    }
+
+                    innerCapturedWarnings = tx.CapturedWarnings;
+                }
+
+                foreach (string w in result.Warnings)
+                    if (!mergedWarnings.Contains(w)) mergedWarnings.Add(w);
+                foreach (string w in toolWarnings)
+                    if (!mergedWarnings.Contains(w)) mergedWarnings.Add(w);
+                if (innerCapturedWarnings != null)
+                {
+                    foreach (string w in innerCapturedWarnings)
+                        if (!mergedWarnings.Contains(w)) mergedWarnings.Add(w);
+                }
+
+                if (dryRun)
+                {
+                    if (scope.IsActive)
+                        scope.Cancel();
+
+                    Newtonsoft.Json.Linq.JObject dryData = result.Data as Newtonsoft.Json.Linq.JObject
+                        ?? (result.Data == null
+                            ? new Newtonsoft.Json.Linq.JObject()
+                            : new Newtonsoft.Json.Linq.JObject { ["result"] = result.Data });
+                    dryData["document"] = host.DocumentTitle;
+                    dryData["dryRun"] = true;
+                    return ToolResult.Ok("[DRY RUN] " + result.Summary, dryData, mergedWarnings);
+                }
+
+                try
+                {
+                    string scopeCommitStatus = scope.Commit();
+                    bool scopeHasErrors = scope.CapturedErrors != null && scope.CapturedErrors.Count > 0;
+                    if (!string.Equals(scopeCommitStatus, "Committed", StringComparison.OrdinalIgnoreCase) || scopeHasErrors)
+                    {
+                        if (scope.IsActive)
+                        {
+                            try { scope.Cancel(); } catch { }
+                        }
+                        return RevitFailureHelper.BuildCommitFailureResult(
+                            scopeName,
+                            scopeHasErrors ? "RolledBack" : scopeCommitStatus,
+                            scope.CapturedErrors,
+                            scope.CapturedWarnings);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    if (scope.IsActive)
+                    {
+                        try { scope.Cancel(); } catch { }
+                    }
+                    if (scope.CapturedErrors != null && scope.CapturedErrors.Count > 0)
+                    {
+                        return RevitFailureHelper.BuildCommitFailureResult(
+                            scopeName,
+                            "RolledBack",
+                            scope.CapturedErrors,
+                            scope.CapturedWarnings);
+                    }
+                    return ToolResult.Error("REVIT_FAILURE", $"Revit failed to commit '{scopeName}': {ex.Message}", "Nothing was changed in the model. Resolve the error and retry.");
+                }
+
+                if (scope.CapturedWarnings != null)
+                {
+                    foreach (string w in scope.CapturedWarnings)
+                        if (!mergedWarnings.Contains(w)) mergedWarnings.Add(w);
+                }
+            }
+
+            Newtonsoft.Json.Linq.JObject dataObj = result.Data as Newtonsoft.Json.Linq.JObject
+                ?? (result.Data == null
+                    ? new Newtonsoft.Json.Linq.JObject()
+                    : new Newtonsoft.Json.Linq.JObject { ["result"] = result.Data });
+            dataObj["document"] = host.DocumentTitle;
+            return ToolResult.Ok(result.Summary, dataObj, mergedWarnings);
         }
 
         private static ToolResult ExecuteWriteTransaction(

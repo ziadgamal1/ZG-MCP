@@ -130,6 +130,40 @@ namespace ZG.Mcp.Revit.Tools
             TransactionLifecycle.RunRolledBack(new RevitTransactionHost(doc), transactionName, action, warningsOut);
         }
 
+        private sealed class RevitStairsEditScopeHandle : IEditScopeHandle
+        {
+            private readonly StairsEditScope _scope;
+            private readonly ElementId _baseLevelId;
+            private readonly ElementId _topLevelId;
+            private readonly FailureCollector _collector = new FailureCollector();
+
+            public RevitStairsEditScopeHandle(Document doc, string scopeName, ElementId baseLevelId, ElementId topLevelId)
+            {
+                _scope = new StairsEditScope(doc, scopeName);
+                _baseLevelId = baseLevelId;
+                _topLevelId = topLevelId;
+            }
+
+            public bool IsActive => _scope.IsActive;
+            public IReadOnlyList<CapturedFailure> CapturedErrors => _collector.Errors;
+            public IReadOnlyList<string> CapturedWarnings => _collector.Warnings;
+
+            public long Start()
+            {
+                ElementId id = _scope.Start(_baseLevelId, _topLevelId);
+                return RevitCompat.IsValidId(id) ? RevitCompat.GetIdValue(id) : -1;
+            }
+
+            public string Commit()
+            {
+                _scope.Commit(_collector);
+                return _collector.Errors.Count > 0 ? "RolledBack" : "Committed";
+            }
+
+            public void Cancel() => _scope.Cancel();
+            public void Dispose() => _scope.Dispose();
+        }
+
         public static ToolResult RunWrite(
             Document doc,
             string transactionName,
@@ -137,6 +171,28 @@ namespace ZG.Mcp.Revit.Tools
             Func<List<string>, ToolResult> action)
         {
             return TransactionLifecycle.RunWrite(new RevitTransactionHost(doc), transactionName, dryRun, action);
+        }
+
+        /// <summary>
+        /// Runs stairs creation inside a StairsEditScope + inner failure-protected transaction.
+        /// Any inner or scope failure, exception, or dryRun cancels the entire scope so nothing persists.
+        /// </summary>
+        public static ToolResult RunInStairsEditScope(
+            Document doc,
+            string scopeName,
+            ElementId baseLevelId,
+            ElementId topLevelId,
+            bool dryRun,
+            Func<ElementId, List<string>, ToolResult> action)
+        {
+            var host = new RevitTransactionHost(doc);
+            var scope = new RevitStairsEditScopeHandle(doc, scopeName, baseLevelId, topLevelId);
+            return TransactionLifecycle.RunInEditScope(
+                host,
+                scope,
+                scopeName,
+                dryRun,
+                (stairsIdVal, warnings) => action(RevitCompat.CreateElementId(stairsIdVal), warnings));
         }
     }
 }

@@ -27,6 +27,7 @@ namespace ZG.Mcp.Revit.Tools
             Register(registry, dispatcher, Z2ToolSchemas.PlaceColumns, HandlePlaceColumns);
             Register(registry, dispatcher, Z2ToolSchemas.CreateBeams, HandleCreateBeams);
             Register(registry, dispatcher, Z2ToolSchemas.CreateOpenings, HandleCreateOpenings);
+            Register(registry, dispatcher, Z2ToolSchemas.CreateStairs, HandleCreateStairs);
         }
 
         private static void Register(
@@ -957,6 +958,247 @@ namespace ZG.Mcp.Revit.Tools
             }
 
             return ToolResult.Error("INVALID_PARAMS", $"Unsupported opening kind '{kind}'.", "Use 'shaft', 'wall', or 'floor'.");
+        }
+
+        // =====================================================================
+        // 12. create_stairs
+        // =====================================================================
+        private static ToolResult HandleCreateStairs(UIApplication uiApp, JObject args)
+        {
+            Document doc = Z0Tools.ResolveDocument(uiApp, args?["document"]?.Value<string>(), out ToolResult docErr);
+            if (doc == null) return docErr;
+
+            if (!RevitModellingHelpers.TryParseVec3Mm(args?["startMm"], out Vec3Mm startMm))
+                return ToolResult.Error("INVALID_PARAMS", "Provide 'startMm': [x,y,z] in mm.", "Pass a valid start point in mm.");
+
+            if (args?["baseLevelId"] == null && string.IsNullOrWhiteSpace(args?["baseLevel"]?.Value<string>()))
+                return ToolResult.Error("INVALID_PARAMS", "Provide 'baseLevel' or 'baseLevelId'.", "Specify the stair base level.");
+            if (args?["topLevelId"] == null && string.IsNullOrWhiteSpace(args?["topLevel"]?.Value<string>()))
+                return ToolResult.Error("INVALID_PARAMS", "Provide 'topLevel' or 'topLevelId'.", "Specify the stair top level.");
+
+            Level baseLevel = RevitModellingHelpers.ResolveLevel(doc, args?["baseLevelId"]?.Value<long?>(), args?["baseLevel"]?.Value<string>(), out ToolResult baseErr);
+            if (baseLevel == null) return baseErr;
+
+            Level topLevel = RevitModellingHelpers.ResolveLevel(doc, args?["topLevelId"]?.Value<long?>(), args?["topLevel"]?.Value<string>(), out ToolResult topErr);
+            if (topLevel == null) return topErr;
+
+            // Parse direction as either [x,y,z] array or numeric angle in degrees (default [1,0,0]).
+            Vec3Mm? dirVec = null;
+            double? dirDeg = null;
+            JToken dirTok = args?["direction"];
+            if (dirTok != null && dirTok.Type != JTokenType.Null)
+            {
+                if (dirTok is JArray)
+                {
+                    if (!RevitModellingHelpers.TryParseVec3Mm(dirTok, out Vec3Mm parsedVec))
+                        return ToolResult.Error("INVALID_PARAMS", "'direction' array must be [x,y,z].", "Pass e.g. [1,0,0] or an angle in degrees.");
+                    dirVec = parsedVec;
+                }
+                else
+                {
+                    dirDeg = dirTok.Value<double>();
+                }
+            }
+
+            if (!StairsMath.TryResolveDirection(dirVec, dirDeg, out double ux, out double uy, out string dirErr))
+                return ToolResult.Error("INVALID_PARAMS", dirErr, "Pass a non-vertical [x,y,z] vector or angle in degrees.");
+
+            double widthMm = args?["widthMm"]?.Value<double?>() ?? StairsMath.DefaultWidthMm;
+            bool landing = args?["landing"]?.Value<bool?>() ?? false;
+            string turn = args?["turn"]?.Value<string>() ?? "straight";
+            bool wantRailings = args?["railings"]?.Value<bool?>() ?? true;
+            int? desiredRisers = args?["risers"]?.Value<int?>();
+            double? desiredTreadMm = args?["treadMm"]?.Value<double?>();
+            bool dryRun = args?["dry_run"]?.Value<bool?>() ?? false;
+
+            StairsType stairsType = RevitModellingHelpers.ResolveElementType<StairsType>(
+                doc, null, args?["stairsType"]?.Value<string>(), null, out ToolResult stErr);
+            if (stairsType == null) return stErr;
+
+            var limits = new StairsTypeLimitsMm(
+                maxRiserHeightMm: UnitConverter.FeetToMm(stairsType.MaxRiserHeight, 4),
+                minTreadDepthMm: UnitConverter.FeetToMm(stairsType.MinTreadDepth, 4),
+                minRunWidthMm: UnitConverter.FeetToMm(stairsType.MinRunWidth, 4));
+
+            if (!StairsMath.TryPlanStairs(
+                UnitConverter.FeetToMm(baseLevel.Elevation, 4),
+                UnitConverter.FeetToMm(topLevel.Elevation, 4),
+                startMm,
+                ux,
+                uy,
+                widthMm,
+                landing,
+                turn,
+                limits,
+                out StairsPlanMm plan,
+                out string planErr,
+                desiredRisers,
+                desiredTreadMm))
+            {
+                return ToolResult.Error("INVALID_STAIRS", planErr, $"Adjust widthMm, risers, treadMm, or choose another stairsType (current '{RevitModellingHelpers.FormatTypeLabel(stairsType)}': maxRiser={Math.Round(limits.MaxRiserHeightMm, 1)} mm, minTread={Math.Round(limits.MinTreadDepthMm, 1)} mm, minWidth={Math.Round(limits.MinRunWidthMm, 1)} mm).");
+            }
+
+            long createdStairsIdVal = -1;
+            var runIds = new JArray();
+            var landingIds = new JArray();
+
+            ToolResult scopeResult = RevitTransactionHelper.RunInStairsEditScope(
+                doc,
+                $"ZG: create stairs from '{baseLevel.Name}' to '{topLevel.Name}'",
+                baseLevel.Id,
+                topLevel.Id,
+                dryRun,
+                (stairsId, warnings) =>
+                {
+                    Stairs stairs = doc.GetElement(stairsId) as Stairs;
+                    if (stairs == null)
+                        return ToolResult.Error("CREATE_FAILED", "Revit did not create a Stairs element inside StairsEditScope.", "Verify baseLevel and topLevel.");
+
+                    if (!stairs.GetTypeId().Equals(stairsType.Id))
+                    {
+                        stairs.ChangeTypeId(stairsType.Id);
+                        doc.Regenerate();
+                    }
+
+                    stairs.DesiredRisersNumber = plan.Risers;
+                    stairs.ActualTreadDepth = UnitConverter.MmToFeet(plan.TreadMm);
+
+                    double widthFt = UnitConverter.MmToFeet(plan.WidthMm);
+                    var createdRuns = new List<StairsRun>(plan.Runs.Count);
+
+                    foreach (StairsRunPlanMm runPlan in plan.Runs)
+                    {
+                        XYZ rStart = RevitModellingHelpers.ToXyzFeet(runPlan.StartMm);
+                        XYZ rEnd = RevitModellingHelpers.ToXyzFeet(runPlan.EndMm);
+                        Line locLine = Line.CreateBound(rStart, rEnd);
+                        StairsRun run = StairsRun.CreateStraightRun(doc, stairsId, locLine, StairsRunJustification.Center);
+                        if (run == null)
+                            return ToolResult.Error("CREATE_FAILED", "Revit returned null from StairsRun.CreateStraightRun.", "Check startMm, widthMm, and level elevations.");
+
+                        run.ActualRunWidth = widthFt;
+                        createdRuns.Add(run);
+                        runIds.Add(RevitCompat.GetIdValue(run.Id));
+                    }
+
+                    if (plan.HasLanding && createdRuns.Count == 2)
+                    {
+                        if (!StairsLanding.CanCreateAutomaticLanding(doc, createdRuns[0].Id, createdRuns[1].Id))
+                        {
+                            return ToolResult.Error(
+                                "LANDING_FAILED",
+                                $"Revit cannot create an automatic landing between the two stair runs (turn='{plan.Turn}').",
+                                "Check stair width, landing clearance, and level height.");
+                        }
+
+                        IList<ElementId> lIds = StairsLanding.CreateAutomaticLanding(doc, createdRuns[0].Id, createdRuns[1].Id);
+                        if (lIds != null)
+                        {
+                            foreach (ElementId lid in lIds)
+                                landingIds.Add(RevitCompat.GetIdValue(lid));
+                        }
+                    }
+
+                    createdStairsIdVal = RevitCompat.GetIdValue(stairsId);
+
+                    var data = new JObject
+                    {
+                        ["stairsId"] = createdStairsIdVal,
+                        ["runIds"] = runIds,
+                        ["landingIds"] = landingIds,
+                        ["railingIds"] = new JArray(),
+                        ["risers"] = plan.Risers,
+                        ["riserMm"] = plan.RiserMm,
+                        ["treadMm"] = plan.TreadMm,
+                        ["widthMm"] = plan.WidthMm,
+                        ["runLengthMm"] = Math.Round(plan.Runs.Sum(r => r.LengthMm), 1),
+                        ["stairsType"] = RevitModellingHelpers.FormatTypeLabel(stairsType),
+                        ["baseLevel"] = baseLevel.Name,
+                        ["topLevel"] = topLevel.Name,
+                        ["ids"] = new JArray(createdStairsIdVal)
+                    };
+
+                    return ToolResult.Ok(
+                        $"Created stairs (id {createdStairsIdVal}, {plan.Risers} risers @ {plan.RiserMm} mm, tread {plan.TreadMm} mm) from '{baseLevel.Name}' to '{topLevel.Name}'.",
+                        data,
+                        warnings);
+                });
+
+            if (!scopeResult.IsOk || dryRun || createdStairsIdVal <= 0)
+                return scopeResult;
+
+            // Post-commit railing handling: Revit may auto-create default railings on StairsEditScope.Commit.
+            ElementId committedStairsId = RevitCompat.CreateElementId(createdStairsIdVal);
+            Stairs committedStairs = doc.GetElement(committedStairsId) as Stairs;
+            var railingIdsArr = new JArray();
+
+            if (committedStairs != null)
+            {
+                ICollection<ElementId> existingRailings = committedStairs.GetAssociatedRailings();
+                if (wantRailings)
+                {
+                    if (existingRailings != null && existingRailings.Count > 0)
+                    {
+                        foreach (ElementId rid in existingRailings)
+                            railingIdsArr.Add(RevitCompat.GetIdValue(rid));
+                    }
+                    else
+                    {
+                        RailingType rType = new FilteredElementCollector(doc)
+                            .OfClass(typeof(RailingType))
+                            .Cast<RailingType>()
+                            .FirstOrDefault();
+
+                        if (rType != null)
+                        {
+                            ToolResult railRes = RevitTransactionHelper.RunWrite(doc, $"ZG: add railings to stairs {createdStairsIdVal}", dryRun: false, rw =>
+                            {
+                                ICollection<ElementId> createdRailings = Railing.Create(doc, committedStairsId, rType.Id, RailingPlacementPosition.Treads);
+                                var rArr = new JArray();
+                                if (createdRailings != null)
+                                {
+                                    foreach (ElementId rid in createdRailings)
+                                        rArr.Add(RevitCompat.GetIdValue(rid));
+                                }
+                                return ToolResult.Ok("Created railings.", new JObject { ["railingIds"] = rArr }, rw);
+                            });
+
+                            if (railRes.IsOk && railRes.Data is JObject rData && rData["railingIds"] is JArray createdArr)
+                            {
+                                foreach (JToken rt in createdArr) railingIdsArr.Add(rt);
+                            }
+                            else if (!railRes.IsOk)
+                            {
+                                scopeResult.Warnings.Add($"Stairs created, but adding railings failed: {railRes.Message}");
+                            }
+                        }
+                        else
+                        {
+                            scopeResult.Warnings.Add("No RailingType loaded in the model; stairs created without railings.");
+                        }
+                    }
+                }
+                else if (existingRailings != null && existingRailings.Count > 0)
+                {
+                    ToolResult delRailRes = RevitTransactionHelper.RunWrite(doc, $"ZG: remove auto railings on stairs {createdStairsIdVal}", dryRun: false, rw =>
+                    {
+                        doc.Delete(existingRailings);
+                        return ToolResult.Ok("Removed auto railings.", new JObject(), rw);
+                    });
+                    if (!delRailRes.IsOk)
+                        scopeResult.Warnings.Add($"Could not remove auto-created railings: {delRailRes.Message}");
+                }
+            }
+
+            if (scopeResult.Data is JObject finalData)
+            {
+                finalData["railingIds"] = railingIdsArr;
+                var allIds = new JArray(createdStairsIdVal);
+                foreach (JToken rid in railingIdsArr)
+                    allIds.Add(rid);
+                finalData["ids"] = allIds;
+            }
+
+            return scopeResult;
         }
 
         private static int? ParseWallLocationLine(string value, out string error)

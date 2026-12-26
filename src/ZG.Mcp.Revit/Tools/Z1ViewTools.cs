@@ -412,21 +412,92 @@ namespace ZG.Mcp.Revit.Tools
             bool? cropActive = args?["cropActive"]?.Value<bool?>();
             bool? cropVisible = args?["cropVisible"]?.Value<bool?>();
             bool? annotationCrop = args?["annotationCrop"]?.Value<bool?>();
+            bool detachScopeBox = args?["detachScopeBox"]?.Value<bool?>() ?? false;
 
             if (!TryResolveWorldBboxFromArgs(doc, args, out BboxMm worldBoxMm, out bool hasBox, out ToolResult boxErr))
                 return boxErr;
 
-            if (!hasBox && !cropActive.HasValue && !cropVisible.HasValue && !annotationCrop.HasValue)
+            if (!hasBox && !cropActive.HasValue && !cropVisible.HasValue && !annotationCrop.HasValue && !detachScopeBox)
             {
-                return ToolResult.Error("INVALID_PARAMS", "Provide bboxMinMm/bboxMaxMm, elementIds, cropActive, cropVisible, or annotationCrop.", "Pass e.g. elementIds: [12345], paddingMm: 500.");
+                return ToolResult.Error("INVALID_PARAMS", "Provide bboxMinMm/bboxMaxMm, elementIds, cropActive, cropVisible, annotationCrop, or detachScopeBox.", "Pass e.g. elementIds: [12345], paddingMm: 500.");
+            }
+
+            // Detect Scope Box (and whether a View Template controls it) before modifying anything.
+            Parameter scopeParam = view.get_Parameter(BuiltInParameter.VIEWER_VOLUME_OF_INTEREST_CROP);
+            ElementId scopeId = (scopeParam != null && scopeParam.StorageType == StorageType.ElementId)
+                ? scopeParam.AsElementId()
+                : ElementId.InvalidElementId;
+            bool hasScopeBox = RevitCompat.IsValidId(scopeId);
+            string scopeBoxName = hasScopeBox ? (doc.GetElement(scopeId)?.Name ?? $"id {RevitCompat.GetIdValue(scopeId)}") : null;
+            bool scopeControlledByTemplate = IsParameterControlledByViewTemplate(doc, view, scopeParam, out string templateName);
+
+            if (hasBox && hasScopeBox && !detachScopeBox)
+            {
+                string tplNote = scopeControlledByTemplate
+                    ? $" The Scope Box parameter is controlled by view template '{templateName}'."
+                    : string.Empty;
+                string fix = scopeControlledByTemplate
+                    ? $"Clear or edit view template '{templateName}' (e.g. apply_view_template with clear:true) and retry crop_view with detachScopeBox:true."
+                    : "Pass detachScopeBox: true to detach the scope box and apply the requested crop.";
+                return ToolResult.Error(
+                    "SCOPE_BOX_CONTROLS_CROP",
+                    $"View '{view.Name}' crop is controlled by Scope Box '{scopeBoxName}' (id {RevitCompat.GetIdValue(scopeId)}).{tplNote}",
+                    fix);
+            }
+
+            if (detachScopeBox && hasScopeBox && (scopeControlledByTemplate || scopeParam == null || scopeParam.IsReadOnly))
+            {
+                string tplNote = scopeControlledByTemplate
+                    ? $" because view template '{templateName}' controls the Scope Box parameter"
+                    : " because the Scope Box parameter is read-only on this view";
+                return ToolResult.Error(
+                    "SCOPE_BOX_CONTROLS_CROP",
+                    $"Cannot detach Scope Box '{scopeBoxName}' (id {RevitCompat.GetIdValue(scopeId)}) from '{view.Name}'{tplNote}.",
+                    scopeControlledByTemplate
+                        ? $"Clear or edit view template '{templateName}' (e.g. apply_view_template with clear:true), then retry crop_view with detachScopeBox:true."
+                        : "Unlock the Scope Box parameter on the view and retry.");
             }
 
             return RevitTransactionHelper.RunWrite(doc, $"ZG: crop view '{view.Name}'", dryRun, warnings =>
             {
+                bool detached = false;
+                if (detachScopeBox && hasScopeBox)
+                {
+                    if (!scopeParam.Set(ElementId.InvalidElementId))
+                    {
+                        return ToolResult.Error(
+                            "SCOPE_BOX_CONTROLS_CROP",
+                            $"Revit refused to detach Scope Box '{scopeBoxName}' from '{view.Name}'.",
+                            "Check whether a view template or workset lock controls this view's Scope Box.");
+                    }
+                    doc.Regenerate();
+                    detached = true;
+                }
+
                 if (hasBox)
                 {
-                    ApplyWorldCropToView(view, worldBoxMm);
+                    ApplyWorldCropToView(view, worldBoxMm, out BboxMm requestedLocalXy, out AffineFrameMm requestedFrame);
                     view.CropBoxActive = cropActive ?? true;
+                    doc.Regenerate();
+
+                    BoundingBoxXYZ actual = view.CropBox;
+                    if (!ViewMath.TryVerifyCropMatch(
+                        requestedLocalXy,
+                        requestedFrame,
+                        actual != null ? ToLocalBboxMm(actual) : null,
+                        actual != null ? ToAffineFrameMm(actual.Transform) : null,
+                        ViewMath.CropCompareToleranceMm,
+                        out _,
+                        out string verifyErr))
+                    {
+                        string tplHint = scopeControlledByTemplate || (!view.IsTemplate && RevitCompat.IsValidId(view.ViewTemplateId))
+                            ? " Check whether a view template or non-rectangular crop shape controls this view."
+                            : " Check whether a scope box, non-rectangular crop shape, or view constraint prevented the crop change.";
+                        return ToolResult.Error(
+                            "CROP_NOT_APPLIED",
+                            verifyErr,
+                            "Nothing was changed in the model." + tplHint);
+                    }
                 }
                 else if (cropActive.HasValue)
                 {
@@ -453,6 +524,7 @@ namespace ZG.Mcp.Revit.Tools
                     ["viewName"] = view.Name,
                     ["cropActive"] = view.CropBoxActive,
                     ["cropVisible"] = view.CropBoxVisible,
+                    ["scopeBoxDetached"] = detached,
                     ["cropBoxMm"] = ExtractCropBoxMm(view)
                 };
 
@@ -829,7 +901,29 @@ namespace ZG.Mcp.Revit.Tools
 
                         if (regionMm != null)
                         {
-                            ApplyWorldCropToView(view, regionMm);
+                            // Temporarily detach any Scope Box inside this rolled-back transaction so region crop takes effect.
+                            Parameter scopeParam = view.get_Parameter(BuiltInParameter.VIEWER_VOLUME_OF_INTEREST_CROP);
+                            ElementId scopeId = (scopeParam != null && scopeParam.StorageType == StorageType.ElementId)
+                                ? scopeParam.AsElementId()
+                                : ElementId.InvalidElementId;
+                            if (RevitCompat.IsValidId(scopeId))
+                            {
+                                if (scopeParam.IsReadOnly && !view.IsTemplate && RevitCompat.IsValidId(view.ViewTemplateId))
+                                {
+                                    string tplName = doc.GetElement(view.ViewTemplateId)?.Name ?? "view template";
+                                    view.ViewTemplateId = ElementId.InvalidElementId;
+                                    doc.Regenerate();
+                                    txWarnings.Add($"Temporarily cleared view template '{tplName}' during rolled-back region capture to detach scope box (view restored afterward).");
+                                    scopeParam = view.get_Parameter(BuiltInParameter.VIEWER_VOLUME_OF_INTEREST_CROP);
+                                }
+                                if (scopeParam != null && !scopeParam.IsReadOnly)
+                                {
+                                    scopeParam.Set(ElementId.InvalidElementId);
+                                    doc.Regenerate();
+                                }
+                            }
+
+                            ApplyWorldCropToView(view, regionMm, out _, out _);
                             view.CropBoxActive = true;
                         }
 
@@ -1137,37 +1231,54 @@ namespace ZG.Mcp.Revit.Tools
             return true;
         }
 
-        private static void ApplyWorldCropToView(View view, BboxMm worldBoxMm)
+        private static bool IsParameterControlledByViewTemplate(Document doc, View view, Parameter param, out string templateName)
+        {
+            templateName = null;
+            if (view == null || view.IsTemplate || param == null) return false;
+            if (!RevitCompat.IsValidId(view.ViewTemplateId)) return false;
+
+            View template = doc.GetElement(view.ViewTemplateId) as View;
+            if (template == null) return false;
+            templateName = template.Name;
+
+            ICollection<ElementId> nonControlled = template.GetNonControlledTemplateParameterIds();
+            if (nonControlled != null && nonControlled.Contains(param.Id))
+                return false;
+
+            return param.IsReadOnly || nonControlled != null;
+        }
+
+        private static AffineFrameMm ToAffineFrameMm(Transform t)
+        {
+            if (t == null) return AffineFrameMm.Identity;
+            return new AffineFrameMm(
+                new Vec3Mm(UnitConverter.FeetToMm(t.Origin.X, 4), UnitConverter.FeetToMm(t.Origin.Y, 4), UnitConverter.FeetToMm(t.Origin.Z, 4)),
+                new Vec3Mm(t.BasisX.X, t.BasisX.Y, t.BasisX.Z),
+                new Vec3Mm(t.BasisY.X, t.BasisY.Y, t.BasisY.Z),
+                new Vec3Mm(t.BasisZ.X, t.BasisZ.Y, t.BasisZ.Z));
+        }
+
+        private static BboxMm ToLocalBboxMm(BoundingBoxXYZ bb)
+        {
+            return new BboxMm(
+                new Vec3Mm(UnitConverter.FeetToMm(bb.Min.X, 4), UnitConverter.FeetToMm(bb.Min.Y, 4), UnitConverter.FeetToMm(bb.Min.Z, 4)),
+                new Vec3Mm(UnitConverter.FeetToMm(bb.Max.X, 4), UnitConverter.FeetToMm(bb.Max.Y, 4), UnitConverter.FeetToMm(bb.Max.Z, 4)));
+        }
+
+        private static void ApplyWorldCropToView(View view, BboxMm worldBoxMm, out BboxMm requestedLocalXy, out AffineFrameMm frameMm)
         {
             BoundingBoxXYZ current = view.CropBox;
-            Transform inv = current.Transform.Inverse;
+            frameMm = ToAffineFrameMm(current.Transform);
+            BboxMm localMm = ViewMath.TransformWorldBoxToViewLocal(worldBoxMm, frameMm);
 
-            XYZ[] worldCorners =
-            {
-                ToXyzFeet(new Vec3Mm(worldBoxMm.Min.X, worldBoxMm.Min.Y, worldBoxMm.Min.Z)),
-                ToXyzFeet(new Vec3Mm(worldBoxMm.Max.X, worldBoxMm.Min.Y, worldBoxMm.Min.Z)),
-                ToXyzFeet(new Vec3Mm(worldBoxMm.Min.X, worldBoxMm.Max.Y, worldBoxMm.Min.Z)),
-                ToXyzFeet(new Vec3Mm(worldBoxMm.Max.X, worldBoxMm.Max.Y, worldBoxMm.Min.Z)),
-                ToXyzFeet(new Vec3Mm(worldBoxMm.Min.X, worldBoxMm.Min.Y, worldBoxMm.Max.Z)),
-                ToXyzFeet(new Vec3Mm(worldBoxMm.Max.X, worldBoxMm.Min.Y, worldBoxMm.Max.Z)),
-                ToXyzFeet(new Vec3Mm(worldBoxMm.Min.X, worldBoxMm.Max.Y, worldBoxMm.Max.Z)),
-                ToXyzFeet(new Vec3Mm(worldBoxMm.Max.X, worldBoxMm.Max.Y, worldBoxMm.Max.Z))
-            };
+            double curMinZMm = UnitConverter.FeetToMm(current.Min.Z, 4);
+            double curMaxZMm = UnitConverter.FeetToMm(current.Max.Z, 4);
+            requestedLocalXy = new BboxMm(
+                new Vec3Mm(localMm.Min.X, localMm.Min.Y, curMinZMm),
+                new Vec3Mm(localMm.Max.X, localMm.Max.Y, curMaxZMm));
 
-            double minX = double.PositiveInfinity, minY = double.PositiveInfinity;
-            double maxX = double.NegativeInfinity, maxY = double.NegativeInfinity;
-
-            foreach (XYZ wc in worldCorners)
-            {
-                XYZ lc = inv.OfPoint(wc);
-                if (lc.X < minX) minX = lc.X;
-                if (lc.Y < minY) minY = lc.Y;
-                if (lc.X > maxX) maxX = lc.X;
-                if (lc.Y > maxY) maxY = lc.Y;
-            }
-
-            current.Min = new XYZ(minX, minY, current.Min.Z);
-            current.Max = new XYZ(maxX, maxY, current.Max.Z);
+            current.Min = new XYZ(UnitConverter.MmToFeet(localMm.Min.X), UnitConverter.MmToFeet(localMm.Min.Y), current.Min.Z);
+            current.Max = new XYZ(UnitConverter.MmToFeet(localMm.Max.X), UnitConverter.MmToFeet(localMm.Max.Y), current.Max.Z);
             view.CropBox = current;
         }
 
@@ -1249,12 +1360,11 @@ namespace ZG.Mcp.Revit.Tools
             {
                 BoundingBoxXYZ bb = view.CropBox;
                 if (bb == null) return null;
-                XYZ wMin = bb.Transform.OfPoint(bb.Min);
-                XYZ wMax = bb.Transform.OfPoint(bb.Max);
+                BboxMm world = ViewMath.TransformViewBoxToWorld(ToLocalBboxMm(bb), ToAffineFrameMm(bb.Transform));
                 return new JObject
                 {
-                    ["min"] = new JArray(UnitConverter.PointFeetToMm(Math.Min(wMin.X, wMax.X), Math.Min(wMin.Y, wMax.Y), Math.Min(wMin.Z, wMax.Z))),
-                    ["max"] = new JArray(UnitConverter.PointFeetToMm(Math.Max(wMin.X, wMax.X), Math.Max(wMin.Y, wMax.Y), Math.Max(wMin.Z, wMax.Z)))
+                    ["min"] = new JArray(world.Min.ToArray()),
+                    ["max"] = new JArray(world.Max.ToArray())
                 };
             }
             catch

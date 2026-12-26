@@ -14,7 +14,7 @@ namespace ZG.Mcp.Core.Tests
         [Fact]
         public void AllZ2ToolSchemas_Valid_DryRunPresent_AndDeleteDefaultsTrue()
         {
-            Assert.Equal(16, Z2ToolSchemas.All.Count);
+            Assert.Equal(17, Z2ToolSchemas.All.Count);
 
             foreach (ToolSchemaSpec spec in Z2ToolSchemas.All)
             {
@@ -47,7 +47,16 @@ namespace ZG.Mcp.Core.Tests
                 {
                     var propObj = p.Value as JObject;
                     Assert.NotNull(propObj);
-                    Assert.Contains((string)propObj["type"], ValidJsonSchemaTypes);
+                    if (propObj["type"] is JArray typeArr)
+                    {
+                        Assert.NotEmpty(typeArr);
+                        foreach (JToken t in typeArr)
+                            Assert.Contains((string)t, ValidJsonSchemaTypes);
+                    }
+                    else
+                    {
+                        Assert.Contains((string)propObj["type"], ValidJsonSchemaTypes);
+                    }
                     Assert.False(string.IsNullOrWhiteSpace((string)propObj["description"]));
                 }
 

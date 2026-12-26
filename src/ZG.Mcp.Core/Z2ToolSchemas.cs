@@ -527,6 +527,47 @@ namespace ZG.Mcp.Core
                 ["additionalProperties"] = false
             });
 
+        public static readonly ToolSchemaSpec CreateStairs = new ToolSchemaSpec(
+            name: "create_stairs",
+            description: "Create a straight stair run (or two runs with a mid-height landing and straight/left/right turn) between two levels inside a failure-safe StairsEditScope. Example: {\"baseLevel\":\"Level 1\",\"topLevel\":\"Level 2\",\"startMm\":[0,0,0],\"direction\":[1,0,0],\"widthMm\":1200}",
+            requiredPermission: PermissionProfile.Model,
+            inputSchema: new JObject
+            {
+                ["type"] = "object",
+                ["properties"] = new JObject
+                {
+                    ["document"] = new JObject { ["type"] = "string", ["description"] = "Optional open document title." },
+                    ["baseLevel"] = new JObject { ["type"] = "string", ["description"] = "Base level name." },
+                    ["baseLevelId"] = new JObject { ["type"] = "integer", ["description"] = "Optional base level ElementId." },
+                    ["topLevel"] = new JObject { ["type"] = "string", ["description"] = "Top level name." },
+                    ["topLevelId"] = new JObject { ["type"] = "integer", ["description"] = "Optional top level ElementId." },
+                    ["startMm"] = Point3Schema("Run start point [x,y,z] in mm (XY used at baseLevel elevation)."),
+                    ["direction"] = new JObject
+                    {
+                        ["type"] = new JArray("array", "number"),
+                        ["items"] = new JObject { ["type"] = "number" },
+                        ["minItems"] = 3,
+                        ["maxItems"] = 3,
+                        ["description"] = "Run direction as [x,y,z] vector or angle in degrees CCW from +X (default [1,0,0])."
+                    },
+                    ["widthMm"] = new JObject { ["type"] = "number", ["description"] = "Run width in mm (default 1000)." },
+                    ["stairsType"] = new JObject { ["type"] = "string", ["description"] = "Optional StairsType name." },
+                    ["railings"] = new JObject { ["type"] = "boolean", ["description"] = "Keep/create railings on the stair (default true)." },
+                    ["landing"] = new JObject { ["type"] = "boolean", ["description"] = "If true, create two runs with an automatic mid-height landing (default false)." },
+                    ["turn"] = new JObject
+                    {
+                        ["type"] = "string",
+                        ["enum"] = new JArray("straight", "left", "right"),
+                        ["description"] = "Turn direction at mid-height landing when landing:true (default 'straight')."
+                    },
+                    ["risers"] = new JObject { ["type"] = "integer", ["description"] = "Optional explicit riser count (validated against StairsType max riser height)." },
+                    ["treadMm"] = new JObject { ["type"] = "number", ["description"] = "Optional explicit tread depth in mm (validated against StairsType min tread depth)." },
+                    ["dry_run"] = DryRunProp()
+                },
+                ["required"] = new JArray("startMm"),
+                ["additionalProperties"] = false
+            });
+
         public static readonly ToolSchemaSpec DeleteElements = new ToolSchemaSpec(
             name: "delete_elements",
             description: "Delete elements (Full permission required; dry_run defaults to TRUE and reports dependent elements Revit would also delete, such as hosted doors). Example: {\"elementIds\":[12345],\"dry_run\":true}",
@@ -557,6 +598,7 @@ namespace ZG.Mcp.Core
             PlaceColumns,
             CreateBeams,
             CreateOpenings,
+            CreateStairs,
             ModifyElements,
             SetParameters,
             ChangeType,

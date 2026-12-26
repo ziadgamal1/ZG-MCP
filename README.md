@@ -18,7 +18,7 @@ ZG MCP **never** pretends to talk to Revit when Revit is closed.
 - **`src/ZG.Mcp.Shim`** (`net8.0`, `zg-mcp.exe`): stdio ↔ localhost HTTP proxy with live session discovery (`--revit 2024`, `--pid <N>`).
 - **Single-source version**: defined once in `Directory.Build.props` (`ZgMcpVersion`) and surfaced in the ZG MCP window title, `revit_status`, MCP `serverInfo`, and the Windows installer filename.
 
-## Tools (Z0–Z4 + Z6a Families — 62 Tools)
+## Tools (Z0–Z4 + Z6a Families — 66 Tools)
 
 | Tool | Permission | Description |
 |---|---|---|
@@ -32,7 +32,7 @@ ZG MCP **never** pretends to talk to Revit when Revit is closed.
 | `view_capture` | Read Only | Export a view (plan, section, 3D, or sheet) as PNG base64 image with optional element highlight and region crop |
 | `create_view` | Document | Create floor/ceiling/structural plan, section, elevation, 3D isometric, or drafting view (`dry_run`, `unique_name`) |
 | `set_view_range` | Document | Set a plan view's top, cut, bottom, and depth planes in mm (`dry_run`) |
-| `crop_view` | Document | Crop a view from bbox (mm) or element ids + padding, and toggle crop/annotation crop (`dry_run`) |
+| `crop_view` | Document | Crop a view from bbox (mm) or element ids + padding, verify crop within 5 mm, and optionally detach a controlling scope box (`dry_run`) |
 | `set_view_properties` | Document | Update scale, detail level, discipline, visual style, phase, and phase filter (`dry_run`) |
 | `apply_view_template` | Document | Apply or clear a view template by name or id (`dry_run`) |
 | `isolate_elements` | Document | Temporarily isolate or hide elements/categories in a view, or reset (`dry_run`) |
@@ -47,6 +47,7 @@ ZG MCP **never** pretends to talk to Revit when Revit is closed.
 | `place_columns` | Model | Place structural or architectural columns with base/top levels, offsets, rotation (`dry_run`) |
 | `create_beams` | Model | Create structural framing beams with z justification (`dry_run`) |
 | `create_openings` | Model | Create shaft, rectangular wall, or polygon floor openings (`dry_run`) |
+| `create_stairs` | Model | Create a straight stair run or two runs with mid-height landing (straight/left/right) and railings inside `StairsEditScope` (`dry_run`) |
 | `modify_elements` | Model | Move, rotate, mirror, copy, or linearly array elements (`dry_run`) |
 | `set_parameters` | Model | Bulk-set instance or type parameters with mm/m²/m³/deg unit conversion (`dry_run`) |
 | `change_type` | Model | Change element family type by `'Family: Type'` name or id (`dry_run`) |
@@ -58,6 +59,8 @@ ZG MCP **never** pretends to talk to Revit when Revit is closed.
 | `create_conduits` | Model | Create conduit polyline routes with automatic elbows (`dry_run`) |
 | `connect_elements` | Model | Connect MEP connectors via auto/direct/union/transition/elbow/tee (`dry_run`) |
 | `disconnect` | Model | Disconnect connectors between two MEP elements or all connectors on one element (`dry_run`) |
+| `tee_into` | Model | Split a pipe/duct header and add a perpendicular branch + tee (or duct takeoff tap without splitting) in one atomic transaction (`dry_run`) |
+| `assign_circuit` | Model | Create an electrical circuit from elements and optionally assign it to a panel after validating connectors and voltages (`dry_run`) |
 | `place_mep_equipment` | Model | Place mechanical, electrical, or plumbing equipment (R23+) with optional pipe/duct auto-connect (`dry_run`) |
 | `place_fixtures` | Model | Place plumbing/lighting/sprinkler fixtures with optional host face and connect (`dry_run`) |
 | `place_terminals` | Model | Place air terminals (diffusers/grilles) with optional ceiling face host and duct connect (`dry_run`) |
@@ -70,7 +73,8 @@ ZG MCP **never** pretends to talk to Revit when Revit is closed.
 | `create_sheets` | Document | Create drawing sheets with unique numbers, names, and title block types (`dry_run`) |
 | `place_views_on_sheet` | Document | Place views on a sheet at explicit mm coordinates or auto shelf-packed inside title block usable area (`dry_run`) |
 | `list_sheets` | Read Only | List sheets with number, name, title block, viewport count, and current revision (paginated) |
-| `tag_elements` | Document | Tag elements by ids or category with optional leader, overlap-avoiding nudging, and skip-already-tagged (`dry_run`) |
+| `tag_elements` | Document | Tag elements (including rooms, areas, and spaces) by ids or category with optional leader, overlap-avoiding nudging, and skip-already-tagged (`dry_run`) |
+| `create_room_tags` | Document | Tag specific rooms or all placed rooms visible in a view, skipping already-tagged rooms unless `retag:true` (`dry_run`) |
 | `dimension_elements` | Document | Create continuous dimension strings across grids, wall faces/centerlines, or family centers (`dry_run`) |
 | `create_text_note` | Document | Place text note annotations in a view at [x,y,z] mm (`dry_run`) |
 | `revision_cloud` | Document | Create revision cloud polygons linked to existing or newly created ISO 19650 revisions (`dry_run`) |
