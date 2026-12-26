@@ -824,6 +824,41 @@ def room_tags(f):
     room_tag(f, "create_room_tags")
 
 
+@case("11_room_tag_type", "create_room_tags viewId roomIds tagType retag", "create_rooms", "create_levels createPlanViews",
+      "create_walls", "list_loaded_families")
+def room_tag_type(f):
+    fams = f.c.call("list_loaded_families", category="Room Tags")["families"]
+    names = [(fam["name"], t["name"], t["id"]) for fam in fams for t in fam["types"]]
+    if len(names) < 2:
+        raise Skip("requires two room tag types")
+    room_tag(f, "create_room_tags")
+    view = f.c.call("get_element", id=f.level["planViewId"])["id"]
+    room, = [e["id"] for e in f.c.call("find_elements", category="Rooms", bboxMinMm=f.point(-500, -500, -500),
+                                       bboxMaxMm=f.point(7000, 5000, 5000))["items"]]
+    family, name, tid = names[-1]
+    tag, = f.make("create_room_tags", viewId=view, roomIds=[room], tagType=f"{family}: {name}", retag=True)["tagIds"]
+    check(f.get(tag)["typeId"] == tid, "requested room tag type not used")
+
+
+@case("10_no_tee", "create_pipes pipeType", "tee_into headerId branchPointMm")
+def no_tee(f):
+    header, = f.make("create_pipes", pointsMm=[f.point(), f.point(8000)], size="100",
+                     pipeType="Pipe Types: Default")["segmentIds"]
+    body, _ = f.c.raw("tee_into", headerId=header, branchPointMm=f.point(4000, 3000))
+    if body["ok"]:
+        f.track(body["data"])
+        raise Skip("this template's Default pipe type has a tee")
+    check(body["code"] == "NO_FITTING" and "Routing Preferences" in body["fix"] and "Standard" in body["fix"], str(body))
+
+
+@case("timestamp_text", "create_walls", "set_parameters updates")
+def timestamp_text(f):
+    wall = f.wall()
+    text = "2026-12-26T12:00:00Z"
+    f.c.call("set_parameters", updates=[dict(id=wall, name="ALL_MODEL_INSTANCE_COMMENTS", value=text)])
+    check(any(p["value"] == text for p in f.get(wall)["instanceParameters"]), "date-like text refused or altered")
+
+
 @case("11_circuit", "assign_circuit elementIds panelId systemType dry_run", "create_walls", "place_fixtures", "list_loaded_families")
 def circuit(f):
     tid = symbol(f, "Electrical Fixtures")
