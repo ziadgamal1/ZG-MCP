@@ -587,7 +587,7 @@ namespace ZG.Mcp.Core
             if (token == null) return "null";
             switch (token.Type)
             {
-                case JTokenType.Integer: return "integer";
+                case JTokenType.Integer: return TryExtractExactInt64(token, out _) ? "integer" : "an integer outside the supported 64-bit range";
                 case JTokenType.Float: return "number";
                 case JTokenType.String: return "string";
                 case JTokenType.Boolean: return "boolean";

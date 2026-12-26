@@ -367,6 +367,13 @@ namespace ZG.Mcp.Core.Tests
             Assert.False((bool)rawResp["result"]["structuredContent"]["ok"]);
             Assert.Equal("INVALID_PARAMS", (string)rawResp["result"]["structuredContent"]["code"]);
 
+            // An integer literal beyond 64 bits must say so, not "expected integer, got integer".
+            JObject bigResp = await CallRawJsonAsync(
+                server,
+                "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"delete_elements\",\"arguments\":{\"elementIds\":[9223372036854775808]}}}");
+            Assert.Equal("INVALID_PARAMS", (string)bigResp["result"]["structuredContent"]["code"]);
+            Assert.Contains("64-bit range", (string)bigResp["result"]["structuredContent"]["message"]);
+
             // Also verify direct JValue(double) call to ToolArgumentValidator and ElementIdParser never throws.
             var doubleOverflowArgs = new JObject { ["elementIds"] = new JArray(new JValue(9223372036854775808.0)) };
             bool valid = ToolArgumentValidator.ValidateAndNormalize(
