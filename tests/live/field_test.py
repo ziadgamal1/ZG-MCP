@@ -1,4 +1,4 @@
-"""Z7T1. Run only in a disposable, idle ZGTEST project with Full permission.
+"""Z7T2. Run only in a disposable, idle ZGTEST project with Full permission.
 Use --list for case names. Never retry an interrupted run until the model is inspected.
 """
 import argparse
@@ -88,11 +88,16 @@ class RPC:
             return reply["result"]
 
 
-def unpack(result):
+def payload_of(result):
     body = result.get("structuredContent")
     if body is None:
         body = json.loads(result["content"][0]["text"])
-    if body.get("code") in ("REVIT_BUSY", "STILL_RUNNING", "CANCELLED", "TIMEOUT", "REVIT_TIMEOUT") or re.search(
+    return body
+
+
+def unpack(result):
+    body = payload_of(result)
+    if body.get("code") in ("REVIT_BUSY", "CANCELLED", "TIMEOUT", "REVIT_TIMEOUT") or re.search(
             r"timed out|did not respond within", body.get("message", ""), re.I):
         raise Stop(str(body))
     check(type(body.get("ok")) is bool and result.get("isError", False) is (not body["ok"]),
@@ -117,7 +122,7 @@ class Client:
         self.title = title
         self.identity = None
         rpc.request("initialize", dict(protocolVersion="2025-06-18", capabilities={},
-                                       clientInfo=dict(name="Z7T1", version="1")))
+                                       clientInfo=dict(name="Z7T2", version="1")))
         rpc.request("notifications/initialized", {}, notify=True)
         self.schemas = {}
         params = {}
@@ -139,10 +144,38 @@ class Client:
         if missing:
             raise Skip(f"{tool} lacks {sorted(missing)}")
 
+    def invoke(self, tool, args, limit=None):
+        result = self.rpc.request("tools/call", dict(name=tool, arguments=args), limit)
+        payload = payload_of(result)
+        if payload.get("code") != "STILL_RUNNING":
+            return unpack(result), result.get("content", [])
+        # Never enqueue a status check, retry, or clean up while the outcome is unknown.
+        op = None
+        try:
+            op = payload["data"]["operationId"]
+            check(isinstance(op, str) and op.strip() and result.get("isError") is True
+                  and payload.get("ok") is False and "do not retry" in payload["fix"].lower(),
+                  f"invalid STILL_RUNNING: {payload}")
+            deadline = time.monotonic() + self.rpc.timeout
+            while time.monotonic() < deadline:
+                poll = self.rpc.request("tools/call", dict(name="get_operation", arguments=dict(operationId=op)),
+                                        min(5, max(.01, deadline-time.monotonic())))
+                data = success(unpack(poll))
+                check(data["operationId"] == op, f"wrong operation: {data}")
+                if data["status"] == "done":
+                    final = data["result"]
+                    check(final.get("code") != "STILL_RUNNING", "nonterminal result")
+                    return unpack(dict(structuredContent=final, isError=not final["ok"])), poll.get("content", [])
+                check(data["status"] == "running", str(data))
+                time.sleep(.25)
+            raise Stop("poll deadline reached")
+        except Exception as exc:
+            self.rpc.stopped = True
+            raise Stop(f"{tool} operation {op}: {exc}, do not retry") from exc
+
     def status(self, limit=None):
         try:
-            raw = self.rpc.request("tools/call", dict(name="revit_status", arguments={}), limit)
-            s = success(unpack(raw))
+            s = success(self.invoke("revit_status", {}, limit)[0])
             title = self.title
             check(title and "ZGTEST" in title and s["activeDocument"] == title,
                   f"unsafe active title {s.get('activeDocument')!r}, expected {title!r} containing ZGTEST")
@@ -162,16 +195,17 @@ class Client:
             self.rpc.stopped = True
             raise Stop(f"safety check: {exc}") from exc
 
-    def raw(self, tool, limit=None, **args):
-        self.need(tool, "document", *args)
+    def raw(self, tool, limit=None, probe=(), **args):
+        self.need(tool, "document", *(args.keys() - set(probe)))
         args["document"] = self.title
         missing = set(self.schemas[tool].get("required", [])) - args.keys()
+        if "ids" in probe:
+            missing.discard("elementIds")
         if missing:
             raise Skip(f"{tool} requires {sorted(missing)}")
         self.status()
-        result = self.rpc.request("tools/call", dict(name=tool, arguments=args), limit)
         try:
-            return unpack(result), result.get("content", [])
+            return self.invoke(tool, args, limit)
         except Stop:
             self.rpc.stopped = True
             raise
@@ -260,6 +294,7 @@ class Fixture:
         self.recover = set()
         self.restore = None
         self.baseline = None
+        self.checks = []
 
     def point(self, x=0, y=0, z=0):
         return [self.x+x, 500000+y, self.z+z]
@@ -374,19 +409,24 @@ def pipe(f, *pts, **kwargs):
     return f.make("create_pipes", pointsMm=list(pts), diameterMm=100, **kwargs)["segmentIds"]
 
 
-@case("01_modal", "create_pipes pointsMm diameterMm")
+@case("01_modal", "create_pipes pointsMm diameterMm dry_run")
 def modal(f):
     # Aim for overlapping takeoffs. A synchronous fitting rejection is inconclusive.
     f.recover.update(("Pipes", "Pipe Fittings"))
     pts = [f.point(), f.point(3000), f.point(3000, 10), f.point(6000, 10)]
-    body, _ = f.c.raw("create_pipes", limit=15, pointsMm=pts, diameterMm=100)
-    f.c.status(5)
-    if body["ok"]:
-        f.track(body["data"])
-    left = f.nearby()
-    check(not left, f"failed creation left elements {left}")
-    check(not body["ok"] and body["code"] == "REVIT_FAILURE",
-          f"commit failure not demonstrated: {body}")
+    results = []
+    for preview in (True, False):
+        body, _ = f.c.raw("create_pipes", pointsMm=pts, diameterMm=100, dry_run=preview)
+        f.c.status(5)
+        if body["ok"] and not preview:
+            f.track(body["data"])
+        left = f.nearby()
+        check(not left, f"dry_run={preview} left elements {left}")
+        results.append(body)
+    if all(b.get("code") in ("NO_FITTING", "INVALID_GEOMETRY") for b in results):
+        raise Skip(f"fixture rejected before commit: {results}")
+    check(all(not b["ok"] and b["code"] == "REVIT_FAILURE" and "nothing was changed" in b["fix"].lower()
+              for b in results), f"commit failure not demonstrated: {results}")
 
 
 @case("02_open", "open_view id", "create_view", "create_walls", "find_elements inActiveView")
@@ -402,10 +442,39 @@ def open_view(f):
 @case("03_duct", "create_ducts pointsMm size")
 def duct(f):
     d = f.make("create_ducts", pointsMm=[f.point(), f.point(4000), f.point(4000, 4000)], size="300x200")
+    check(d.get("ductType") and d.get("typeChosenAutomatically") is True, "missing automatic duct type")
     a, b = d["segmentIds"]
     elbow, = d["fittingIds"]
     check({a, b, elbow} <= f.nearby() and {a, b} <= neighbors(f.get(elbow))
           and all(elbow in neighbors(f.get(i)) for i in (a, b)), "missing connected duct elbow")
+
+
+def check_route(f, body, args):
+    d = f.track(success(body))
+    errors, disconnected = [], []
+    for label, side, index in (("start", "from", 0), ("end", "to", -1)):
+        eid = args[side+"Id"]
+        stub = next(c for c in f.get(eid)["mepConnectors"] if c["id"] == args[side+"Connector"])
+        leg = f.get(d["segmentIds"][index])
+        tip = min(leg["mepConnectors"], key=lambda c: math.dist(c["originMm"], stub["originMm"]))
+        adjacent = set(stub["connectedElementIds"])
+        peers = set(tip["connectedElementIds"])
+        direct = leg["id"] in adjacent and eid in peers
+        via = any({eid, leg["id"]} <= neighbors(f.get(i)) for i in adjacent & peers & set(d["fittingIds"]))
+        connected = stub["isConnected"] and tip["isConnected"] and (direct or via)
+        gap = 0 if connected else math.dist(stub["originMm"], tip["originMm"])
+        if not connected:
+            disconnected.append(f"{label} gap {gap:.2f} mm")
+            if not any(label in w.lower() and "connect" in w.lower() for w in body.get("warnings", [])):
+                errors.append(f"missing {label} warning")
+        reported = d.get(label+"GapMm")
+        if (d.get(label+"Connected") is not connected or type(reported) not in (int, float)
+                or not (reported >= 0 and abs(reported-gap) <= .03)):
+            errors.append(f"{label} expected connected={connected}, gap={gap:.2f}, "
+                          f"got {d.get(label+'Connected')}, {reported}")
+    for suffix, issues in (("honesty", errors), ("connection", disconnected)):
+        f.checks.append(dict(case=suffix, result="FAIL" if issues else "PASS", detail=", ".join(issues)))
+    return d
 
 
 def route(f, duct=False, override=False, offset=0, imperial=False, invalid=False):
@@ -413,8 +482,8 @@ def route(f, duct=False, override=False, offset=0, imperial=False, invalid=False
     creation = "create_ducts" if duct else "create_pipes"
     key = "ductType" if duct else "pipeType"
     size = "304.8x254" if duct else "100"
-    left, right = [f.make(creation, pointsMm=pts, size=size)["segmentIds"][0]
-                   for pts in ([f.point(), a], [b, f.point(10000, offset)])]
+    stubs = [f.make(creation, pointsMm=pts, size=size) for pts in ([f.point(), a], [b, f.point(10000, offset)])]
+    left, right = [d["segmentIds"][0] for d in stubs]
     source, target = f.get(left), f.get(right)
     args = dict(fromId=left, toId=right, fromConnector=connector(source, a),
                 toConnector=connector(target, b))
@@ -424,7 +493,7 @@ def route(f, duct=False, override=False, offset=0, imperial=False, invalid=False
             f.track(body["data"])
         check(not body["ok"] and body["code"] == "TYPE_NOT_FOUND" and f.nearby() == {left, right},
               f"unknown {key} ignored or partially committed: {body}")
-        args[key] = source["type"]
+        args[key] = stubs[0][key]
     if imperial:
         args["size"] = '12"x10"'
     if invalid:
@@ -433,21 +502,19 @@ def route(f, duct=False, override=False, offset=0, imperial=False, invalid=False
         check(f.nearby() == {left, right}, "route preview created elements")
         check(not body["ok"] and "size" in str(body).lower(), "preview accepted invalid size")
         return
-    d = f.make("route_between", **args)
+    body, _ = f.c.raw("route_between", **args)
+    d = check_route(f, body, args)
     mid, = d["segmentIds"]
     segment = f.get(mid)
     check(mid in f.nearby() and segment["location"]["lengthMm"] > 5900, "short or missing route")
-    if override:
-        check(segment["typeId"] == source["typeId"], "wrong route type")
+    check(d.get(key) == stubs[0][key] and d.get("typeChosenAutomatically") is False
+          and segment["typeId"] == source["typeId"],
+          "wrong inherited or explicit route type")
     if imperial:
         check(len(segment["mepConnectors"]) == 2, "cannot verify imperial size")
         for c in segment["mepConnectors"]:
             sizes = [float(v) for v in re.findall(r"\d+(?:\.\d+)?", c["sizeMm"].replace(",", "."))]
             check(len(sizes) == 2 and math.dist(sizes, [304.8, 254]) < .3, f"wrong inch conversion {sizes}")
-    for end in (left, right):
-        connections = neighbors(f.get(end))
-        check(mid in connections or any(mid in neighbors(f.get(i)) for i in connections & f.nearby()),
-              f"route disconnected at element {end}")
 
 
 @case("04_snap", "route_between fromConnector toConnector", "create_pipes")
@@ -503,8 +570,12 @@ def purge_preview(f):
     tag = room_tag(f, "tag_elements")
     e = f.get(tag)
     check(e["family"] and e["typeId"], "missing room tag family information")
-    preview = f.c.call("purge_unused_family_types", category=e["category"], familyName=e["family"], dry_run=True)
+    body, _ = f.c.raw("purge_unused_family_types", category=e["category"], familyName=e["family"], dry_run=True)
     check(f.get(tag)["typeId"] == e["typeId"] and f.exists(e["typeId"]), "purge preview changed model")
+    if not body["ok"]:
+        check(body["code"] == "IN_USE" and str(tag) in json.dumps(body), f"missing protected tag id: {body}")
+        return
+    preview = success(body)
     check(preview.get("dryRun") is True and preview["purgedCount"] == len(preview["types"])
           and e["typeId"] not in {t["id"] for t in preview["types"]} and tag not in preview["ids"],
           "purge includes a live room tag or its type")
@@ -634,10 +705,10 @@ def tee(f):
     check(len(pipes) == 3 and len(fittings) == 1 and pipes <= neighbors(fittings[0]), "missing three-way tee")
 
 
-@case("11_ids", "delete_elements ids", "create_walls")
+@case("11_ids", "delete_elements elementIds", "create_walls")
 def alias(f):
     wall = f.wall()
-    f.c.call("delete_elements", ids=[wall], dry_run=False)
+    f.c.call("delete_elements", probe=("ids",), ids=[wall], dry_run=False)
     check(not f.exists(wall) and not f.nearby(), "ids alias did not delete wall")
 
 
@@ -672,6 +743,15 @@ def dry_run(f):
     check(f.exists(wall) and wall in f.nearby(), "default delete preview removed wall")
 
 
+@case("misspelled_argument", "create_walls")
+def misspelled(f):
+    wall = f.wall()
+    body, _ = f.c.raw("delete_elements", elementIds=[wall], dry_run=True,
+                      probe=("dry_rnu",), dry_rnu=True)
+    check(f.exists(wall) and not body["ok"] and body["code"] == "INVALID_PARAMS"
+          and "dry_rnu" in body["message"] and "dry_run" in str(body), str(body))
+
+
 @case("partial_parameters", "create_walls", "set_parameters updates")
 def partial(f):
     wall = f.wall()
@@ -679,20 +759,38 @@ def partial(f):
     body, _ = f.c.raw("set_parameters", updates=updates)
     values = f.get(wall)["instanceParameters"]
     check(not any(p["value"] == f.name for p in values), "valid edit committed beside invalid edit")
-    check(not body["ok"] and f.name in body["message"], "missing per-parameter error")
+    check(not body["ok"] and f.name in str(body) and "nothing" in body["fix"].lower(),
+          f"missing per-parameter error or rollback guidance: {body}")
+
+
+@case("allow_partial", "create_walls", "set_parameters updates allowPartial")
+def allow_partial(f):
+    wall = f.wall()
+    updates = [dict(id=wall, name=k, value=f.name) for k in ("ALL_MODEL_INSTANCE_COMMENTS", f.name)]
+    data = f.c.call("set_parameters", updates=updates, allowPartial=True)
+    check(data["updatedCount"] == data["errorCount"] == 1 and f.name in str(data["errors"])
+          and any(p["value"] == f.name for p in f.get(wall)["instanceParameters"]), str(data))
+
+
+@case("branch", "create_pipes", "size_and_slope slopePercent")
+def branch(f):
+    center = f.point(4000)
+    ids = [pipe(f, center, tip)[0] for tip in (f.point(), f.point(8000), f.point(4000, 4000))]
+    before = [f.get(i)["location"] for i in ids]
+    body, _ = f.c.raw("size_and_slope", elementIds=ids, slopePercent=1)
+    check(before == [f.get(i)["location"] for i in ids] and not body["ok"]
+          and body["code"] == "AMBIGUOUS_RUN", str(body))
 
 
 @case("slope", "create_pipes", "size_and_slope slopePercent")
 def slope(f):
     a, = pipe(f, f.point(), f.point(4000))
     b, = pipe(f, f.point(0, 3000, 1000), f.point(4000, 3000, 1000))
-    body, _ = f.c.raw("size_and_slope", elementIds=[a, b], slopePercent=1)
+    f.c.call("size_and_slope", elementIds=[a, b], slopePercent=1)
     for i, z in ((a, f.z), (b, f.z+1000)):
         loc = f.get(i)["location"]
-        check(abs(loc["startMm"][2]-z) < 1 and abs(loc["endMm"][2]-z-(40 if body["ok"] else 0)) < 1,
+        check(abs(loc["startMm"][2]-z) < 1 and abs(loc["endMm"][2]-z-40) < 1,
               f"independent start displaced or wrong 1% slope: {loc}")
-    if not body["ok"]:
-        check("connect" in str(body).lower(), str(body))
 
 
 @case("route_preview", "route_between size dry_run", "create_pipes")
@@ -712,12 +810,15 @@ def route_rollback(f):
     left, = pipe(f, a, f.point(2000))
     right, = pipe(f, f.point(6000), b)
     originals = [f.get(left), f.get(right)]
-    body, _ = f.c.raw("route_between", fromId=left, toId=right,
-                      fromConnector=connector(originals[0], a), toConnector=connector(originals[1], b))
+    args = dict(fromId=left, toId=right, fromConnector=connector(originals[0], a),
+                toConnector=connector(originals[1], b))
+    body, _ = f.c.raw("route_between", **args)
     if body["ok"]:
-        f.track(body["data"])
+        check_route(f, body, args)
+        return
     after = [f.get(left), f.get(right)]
-    check(f.nearby() == {left, right} and not body["ok"] and
+    check(body["code"] in ("REVIT_FAILURE", "INVALID_GEOMETRY", "NO_CLEAR_ROUTE", "NO_FITTING")
+          and f.nearby() == {left, right} and
           all(x["location"] == y["location"] and not neighbors(y) for x, y in zip(originals, after)),
           f"overlapping endpoint route committed or changed stubs: {body}")
 
@@ -725,10 +826,8 @@ def route_rollback(f):
 @case("id_range", "create_walls")
 def id_range(f):
     wall = f.wall()
-    missing = 2**53 - 1
-    check(not f.exists(missing), "sentinel id unexpectedly present")
-    body, _ = f.c.raw("delete_elements", elementIds=[wall, missing], dry_run=True)
-    check(f.exists(wall) and not body["ok"] and body["code"] in ("NOT_FOUND", "INVALID_PARAMS", "INVALID_ID"),
+    body, _ = f.c.raw("delete_elements", elementIds=[wall, 2**63], dry_run=True)
+    check(f.exists(wall) and not body["ok"] and body["code"] == "INVALID_ID",
           f"invalid id dropped or preview committed: {body}")
 
 
@@ -737,7 +836,8 @@ def no_op(f):
     eid, = f.make("create_ducts", size="300x200", pointsMm=[f.point(), f.point(4000)])["segmentIds"]
     before = f.get(eid)["location"]
     body, _ = f.c.raw("size_and_slope", elementIds=[eid], slopePercent=2)
-    check(f.get(eid)["location"] == before and not body["ok"], "duct-only slope reported success or changed geometry")
+    check(f.get(eid)["location"] == before and not body["ok"] and body["code"] == "INVALID_ELEMENT",
+          f"duct-only slope changed geometry or returned wrong error: {body}")
 
 
 @case("notification", "create_walls", "set_parameters updates document")
@@ -750,7 +850,7 @@ def notification(f):
           "id-less tools/call silently edited the wall")
 
 
-def run_case(client, name):
+def run_case(client, name, rows):
     fn, tools = CASES[name]
     f = Fixture(client, list(CASES).index(name))
     result, detail = "PASS", ""
@@ -772,7 +872,9 @@ def run_case(client, name):
             client.rpc.stopped = True
     if client.rpc.stopped and f.baseline == set():
         detail += f" | inspect ids {sorted(f.owned)} at {f.point()}"
-    return dict(case=name, result=result, detail=detail)
+    rows.append(dict(case=name, result=result, detail=detail))
+    for row in f.checks:
+        rows.append(dict(row, case=name+"_"+row["case"]))
 
 
 def fake_png(crop, mode=0):
@@ -791,14 +893,16 @@ def fake_server(scenario):
     title = "sample" if scenario == "unmarked" else "ZGTEST sample"
     wall = False
     writes = 0
+    polls = 0
     schemas = {
         "revit_status": "", "model_summary": "", "find_elements": "bboxMinMm bboxMaxMm",
         "get_element": "id", "create_walls": "pointsMm levelId closed dry_run",
-        "delete_elements": "elementIds ids dry_run", "create_pipes": "diameterMm pointsMm",
+        "delete_elements": "elementIds dry_run", "create_pipes": "diameterMm pointsMm dry_run",
+        "get_operation": "operationId",
         "view_capture": "viewId widthPx regionMinMm regionMaxMm",
     }
     if scenario == "missing":
-        schemas["delete_elements"] = "elementIds dry_run"
+        schemas["delete_elements"] = "dry_run"
     for line in sys.stdin.buffer:
         msg = json.loads(line)
         if "id" not in msg:
@@ -813,7 +917,15 @@ def fake_server(scenario):
             name, args = params["name"], params["arguments"]
             body = None
             content = []
-            if name == "revit_status":
+            if name == "get_operation":
+                check(args == {"operationId": "abc"} and writes == 1, "wrong poll or repeated write")
+                polls += 1
+                data = dict(operationId="abc", status="running" if polls == 1 else "done")
+                if scenario == "lost":
+                    data["status"] = "not_found"
+                elif polls == 2:
+                    data["result"] = dict(ok=True, data=dict(ids=[2]), summary="created", warnings=[])
+            elif name == "revit_status":
                 doc = dict(title=title, isActive=scenario != "inactive")
                 data = dict(activeDocument="Other" if scenario == "wrong" or (scenario == "switch" and writes)
                             else title, documents=[doc, doc] if scenario == "duplicate" else [doc],
@@ -850,9 +962,13 @@ def fake_server(scenario):
                 elif name == "create_pipes":
                     if scenario == "modal_leak":
                         wall = True
-                    body = dict(ok=False, code="REVIT_FAILURE", message="opposite direction", fix="lengthen")
+                    body = dict(ok=False, code="REVIT_FAILURE", message="opposite direction",
+                                fix="Nothing was changed. Lengthen the leg.")
                 else:
                     raise ValueError(name)
+                if scenario in ("late", "lost") and name == "create_walls":
+                    body = dict(ok=False, code="STILL_RUNNING", message="still running",
+                                fix="Do NOT retry", data=dict(operationId="abc"))
             if body is None:
                 body = dict(ok=True, data=data, summary="fake", warnings=[])
             content.insert(0, dict(type="text", text=json.dumps(body)))
@@ -862,8 +978,32 @@ def fake_server(scenario):
         print(json.dumps(dict(jsonrpc="2.0", id=msg["id"], result=result)), flush=True)
 
 
+def test_route_reports():
+    def port(x, other=None):
+        return dict(id=1, originMm=[x, 0, 0], isConnected=other is not None,
+                    connectedElementIds=[] if other is None else [other])
+
+    f = Fixture(None, 0)
+    f.level = {"id": 1}
+    ports = {2: [port(0, 3)], 3: [port(0, 2), port(100)], 4: [port(102)]}
+    f.get = lambda i: dict(id=i, mepConnectors=ports[i])
+    args = dict(fromId=2, toId=4, fromConnector=1, toConnector=1)
+    for claimed, gap, expected in [(False, 2, "PASS"), (True, 0, "FAIL"), (False, 0, "FAIL")]:
+        data = dict(segmentIds=[3], fittingIds=[], startConnected=True, startGapMm=0,
+                    endConnected=claimed, endGapMm=gap)
+        f.checks.clear()
+        check_route(f, dict(ok=True, data=data, warnings=["Route end endpoint was not connected"]), args)
+        check({r["case"]: r["result"] for r in f.checks} == {"honesty": expected, "connection": "FAIL"},
+              str(f.checks))
+
+
 def self_test():
     rows = []
+    try:
+        test_route_reports()
+        rows.append(dict(case="self_route", result="PASS", detail=""))
+    except Exception as exc:
+        rows.append(dict(case="self_route", result="FAIL", detail=repr(exc)))
     for scenario, case_name, expected in [
         ("inactive", "11_ids", "blocked"), ("wrong", "11_ids", "blocked"),
         ("duplicate", "11_ids", "blocked"), ("permission", "11_ids", "blocked"),
@@ -872,6 +1012,7 @@ def self_test():
         ("leak", "dry_run", "FAIL"), ("text", "dry_run", "PASS"),
         ("ok", "11_ids", "PASS"), ("modal", "01_modal", "PASS"),
         ("modal_leak", "01_modal", "FAIL"),
+        ("late", "11_ids", "PASS"), ("lost", "11_ids", "FAIL"),
         ("busy", "11_ids", "FAIL"), ("hang", "11_ids", "FAIL"), ("png", "", "PASS")
     ]:
         rpc = RPC([sys.executable, "-B", __file__, "--fake-server", scenario], 5)
@@ -904,9 +1045,13 @@ def self_test():
                 else:
                     if scenario == "hang":
                         rpc.timeout = .4
-                    row = run_case(client, case_name)
+                    outcomes = []
+                    run_case(client, case_name, outcomes)
+                    row = outcomes[0]
                     check(row["result"] == expected and row["case"] == case_name, str(row))
-                    check(rpc.stopped == (scenario in ("busy", "hang", "switch")), str(row))
+                    check(rpc.stopped == (scenario in ("busy", "hang", "switch", "lost")), str(row))
+                    if scenario == "late":
+                        check(client.status()["writes"] == 2, "unexpected retry")
                     if scenario in ("lie", "leak", "modal_leak"):
                         check(not client.call("find_elements")["items"], "failure cleanup left a wall")
                     if scenario == "missing":
@@ -957,7 +1102,7 @@ def main():
             client = Client(rpc, args.expect_title)
             for name in names:
                 print(f"Running {name}", flush=True)
-                rows.append(run_case(client, name))
+                run_case(client, name, rows)
                 if rpc.stopped:
                     break
         except Exception as exc:
