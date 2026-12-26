@@ -1,4 +1,4 @@
-"""Z7T2. Run only in a disposable, idle ZGTEST project with Full permission.
+"""Z7T3. Run only in a disposable, idle ZGTEST project with Full permission.
 Use --list for case names. Never retry an interrupted run until the model is inspected.
 """
 import argparse
@@ -122,7 +122,7 @@ class Client:
         self.title = title
         self.identity = None
         rpc.request("initialize", dict(protocolVersion="2025-06-18", capabilities={},
-                                       clientInfo=dict(name="Z7T2", version="1")))
+                                       clientInfo=dict(name="Z7T3", version="1")))
         rpc.request("notifications/initialized", {}, notify=True)
         self.schemas = {}
         params = {}
@@ -205,7 +205,10 @@ class Client:
             raise Skip(f"{tool} requires {sorted(missing)}")
         self.status()
         try:
-            return self.invoke(tool, args, limit)
+            body, blocks = self.invoke(tool, args, limit)
+            if body.get("code") in ("COMMIT_PENDING", "TRANSACTION_FAILED"):
+                raise Stop(f"{tool} transaction unresolved, inspect the model before proceeding: {body}")
+            return body, blocks
         except Stop:
             self.rpc.stopped = True
             raise
@@ -303,6 +306,40 @@ class Fixture:
         d = self.c.call("find_elements", bboxMinMm=self.lo, bboxMaxMm=self.hi)
         check(len(d["items"]) == d["total"], "incomplete test-area inventory")
         return {e["id"] for e in d["items"]}
+
+    def category_ids(self, category):
+        ids = set()
+        args = dict(category=category)
+        while True:
+            page = self.c.call("find_elements", **args)
+            ids.update(e["id"] for e in page["items"])
+            if not page.get("nextCursor"):
+                check(len(ids) == page["total"], f"incomplete {category} inventory")
+                return ids
+            check(page["items"] and args.get("cursor") != page["nextCursor"], "stalled inventory")
+            args["cursor"] = page["nextCursor"]
+
+    def unchanged(self, tool, args, *, preview=False, code=None, watch=(), categories=()):
+        # Circuits and view-specific annotations can lack a model bounding box.
+        def snapshot():
+            return (self.nearby(), [self.category_ids(c) for c in categories],
+                    [self.get(i) for i in watch])
+
+        before = snapshot()
+        body, _ = self.c.raw(tool, **args, dry_run=preview)
+        after = snapshot()
+        check(before == after, f"{tool} changed area, category inventory or watched elements: {body}")
+        if preview:
+            data = success(body)
+            check(data.get("dryRun") is True, f"unmarked preview: {body}")
+            for eid in data.get("ids", []):
+                if eid not in watch:
+                    check(not self.exists(eid), f"{tool} left preview id {eid}")
+            return data
+        check(not body["ok"] and (code is None or body["code"] == code)
+              and body["code"] not in ("REVIT_BUSY", "CANCELLED", "TOOL_ERROR", "TRANSACTION_FAILED"),
+              f"unexpected {tool} outcome: {body}")
+        return body
 
     def setup(self, tools):
         for spec in ("delete_elements document elementIds dry_run", "get_element document id",
@@ -462,7 +499,7 @@ def check_route(f, body, args):
         direct = leg["id"] in adjacent and eid in peers
         via = any({eid, leg["id"]} <= neighbors(f.get(i)) for i in adjacent & peers & set(d["fittingIds"]))
         connected = stub["isConnected"] and tip["isConnected"] and (direct or via)
-        gap = 0 if connected else math.dist(stub["originMm"], tip["originMm"])
+        gap = 0 if via else math.dist(stub["originMm"], tip["originMm"])
         if not connected:
             disconnected.append(f"{label} gap {gap:.2f} mm")
             if not any(label in w.lower() and "connect" in w.lower() for w in body.get("warnings", [])):
@@ -550,13 +587,27 @@ def room_tag(f, tool):
     room, = f.make("create_rooms", levelId=f.level["id"], rooms=[
         dict(pointMm=f.point(3000, 2000), name=f.name)])["ids"]
     check(f.get(room)["category"] == "Rooms", "room missing")
+    tags_before = f.category_ids("OST_RoomTags")
     if tool == "tag_elements":
         args = dict(category="Rooms")
     else:
-        args = {"roomIds" if "roomIds" in f.c.props(tool) else "elementIds": [room]}
+        args = dict(roomIds=[room])
+        # A view cannot tag itself. Exercise the all-failed path with an existing id.
+        failure = f.unchanged("tag_elements", dict(viewId=view, elementIds=[view]), code="TAG_FAILED",
+                              categories=["OST_RoomTags"], watch=[room])
+        check(str(view) in str(failure) or "reason" in str(failure).lower() or "view" in failure["message"].lower(),
+              f"missing tag failure reasons: {failure}")
+        opts = dict(categories=["OST_RoomTags"], watch=[room])
+        preview = f.unchanged(tool, dict(viewId=view, **args), preview=True, **opts)
+        check(len(preview.get("tagIds", preview.get("ids", []))) == 1, "empty room tag preview")
+        f.unchanged(tool, dict(viewId=view, roomIds=[room], tagType=f.name), **opts)
     d = f.make(tool, viewId=view, **args)
     tags = d.get("tagIds", d.get("ids", []))
     check(len(tags) == 1 and f.get(tags[0])["category"] == "Room Tags", f"room tag missing: {d}")
+    if tool == "create_room_tags":
+        again = f.c.call(tool, viewName=f.get(view)["name"], retag=False)
+        check(again.get("tagIds", again.get("ids")) == [] and
+              f.category_ids("OST_RoomTags") == tags_before | set(tags), "duplicate room tag")
     return tags[0]
 
 
@@ -587,18 +638,19 @@ def capture(f):
     wall = f.wall(True)
     view = f.plan()
 
-    def image(**kwargs):
-        body, content = f.c.raw("view_capture", viewId=view, widthPx=640, **kwargs)
-        data = success(body)
-        block, = [b for b in content if b["type"] == "image" and b["mimeType"] == "image/png"]
-        blob = base64.b64decode(block["data"], validate=True)
-        check(len(blob) == data["imageBytes"] and data["viewId"] == view, "wrong PNG metadata")
-        return decode_png(blob)
-
-    full = image()
-    region = image(regionMinMm=f.point(-500, -500, -100), regionMaxMm=f.point(3500, 2000, 3500))
+    full = capture_png(f, view)
+    region = capture_png(f, view, regionMinMm=f.point(-500, -500, -100), regionMaxMm=f.point(3500, 2000, 3500))
     compare_png(full, region, 640)
-    check(full == image() and f.exists(wall), "temporary crop persisted")
+    check(full == capture_png(f, view) and f.exists(wall), "temporary crop persisted")
+
+
+def capture_png(f, view, **kwargs):
+    body, content = f.c.raw("view_capture", viewId=view, widthPx=640, **kwargs)
+    data = success(body)
+    block, = [b for b in content if b["type"] == "image" and b["mimeType"] == "image/png"]
+    blob = base64.b64decode(block["data"], validate=True)
+    check(len(blob) == data["imageBytes"] and data["viewId"] == view, "wrong PNG metadata")
+    return decode_png(blob)
 
 
 def active_crop(f, view):
@@ -613,7 +665,8 @@ def scope_value(view):
     return next((p["value"] for p in view["instanceParameters"] if p["name"] == "Scope Box"), None)
 
 
-@case("07_scope", "crop_view viewId bboxMinMm bboxMaxMm", "set_parameters", "open_view", "create_view", "create_walls")
+@case("07_scope", "crop_view viewId bboxMinMm bboxMaxMm paddingMm detachScopeBox",
+      "view_capture viewId widthPx regionMinMm regionMaxMm", "set_parameters", "open_view", "create_view", "create_walls")
 def scope(f):
     boxes = f.c.call("find_elements", category="OST_VolumeOfInterest")["items"]
     if not boxes:
@@ -626,16 +679,24 @@ def scope(f):
     f.activate(view)
     before = active_crop(f, view)
     lo, hi = f.point(-500, -500, -100), f.point(7500, 4500, 3500)
-    body, _ = f.c.raw("crop_view", viewId=view, bboxMinMm=lo, bboxMaxMm=hi)
+    args = dict(viewId=view, bboxMinMm=lo, bboxMaxMm=hi, paddingMm=0)
+    original = scope_value(f.get(view))
+    body, _ = f.c.raw("crop_view", **args)
+    check(not body["ok"] and body["code"] == "SCOPE_BOX_CONTROLS_CROP"
+          and f.get(box)["name"] in body["message"] and active_crop(f, view) == before
+          and scope_value(f.get(view)) == original, f"unclear refusal or partial crop: {body}")
+    region = dict(regionMinMm=lo, regionMaxMm=f.point(3500, 2000, 3500))
+    scoped = capture_png(f, view, **region)
+    check(active_crop(f, view) == before and scope_value(f.get(view)) == original,
+          "region capture changed scope or crop")
+    f.c.call("crop_view", **args, detachScopeBox=True)
     active, bounds = active_crop(f, view)
     value = scope_value(f.get(view))
-    if not body["ok"]:
-        check("scope" in str(body).lower() and (active, bounds) == before and str(box) in str(value),
-              f"unclear refusal or partial crop: {body}")
-    else:
-        check(active and str(box) not in str(value) and
-              all(math.dist(bounds[k][:2], pt[:2]) < 5 for k, pt in (("min", lo), ("max", hi))),
-              f"scope still controls crop or wrong bounds: {value}, {bounds}")
+    check(active and value in (None, "", "-1", "None") and
+          all(math.dist(bounds[k][:2], pt[:2]) <= 5 for k, pt in (("min", lo), ("max", hi))),
+          f"scope still controls crop or wrong bounds: {value}, {bounds}")
+    compare_png(capture_png(f, view), scoped, 640)
+    check(scoped == capture_png(f, view, **region), "scope changed the requested region")
 
 
 def symbol(f, category):
@@ -659,51 +720,88 @@ def plumbing(f):
           "wrong plumbing equipment or position")
 
 
-@case("09_stairs", "create_stairs widthMm startMm", "create_levels")
+@case("09_stairs", "create_stairs baseLevelId topLevelId widthMm startMm direction landing turn dry_run", "create_levels")
 def stairs(f):
-    props = f.c.props("create_stairs")
-    args = dict(startMm=f.point(), widthMm=1200)
-    if "endMm" in props:
-        args["endMm"] = f.point(5000)
-    elif "direction" in props and props["direction"].get("type") == "array":
-        args["direction"] = [1, 0, 0]
-    level = f.make("create_levels", levels=[dict(name=f.name, elevationMm=f.z+3000)])["levels"][0]
-    for label, item in (("baseLevel", f.level), ("topLevel", level)):
-        if label+"Id" in props:
-            args[label+"Id"] = item["id"]
-        else:
-            args[label] = item["name"]
-    f.make("create_stairs", **args)
-    created = [f.get(i) for i in f.nearby() & f.owned]
-    check(any(e["category"] == "Stairs" and e["bboxMm"]["max"][2] >= f.z+2900
-              and e["bboxMm"]["min"][2] <= f.z+200 for e in created), "no stair spanning both levels")
+    stair_run(f, False)
 
 
-@case("10_tee", "create_pipes")
+@case("09_landing", "create_stairs baseLevelId topLevelId widthMm startMm direction landing turn dry_run", "create_levels")
+def landing(f):
+    stair_run(f, True)
+
+
+def stair_run(f, landing):
+    top = f.make("create_levels", levels=[dict(name=f.name, elevationMm=f.z+3000)])["levels"][0]
+    args = dict(baseLevelId=f.level["id"], topLevelId=top["id"], startMm=f.point(), widthMm=1200,
+                direction=0 if landing else [1, 0, 0], landing=landing)
+    if landing:
+        args["turn"] = "left"
+    opts = dict(categories=["OST_Stairs", "OST_StairsRailing"])
+    f.unchanged("create_stairs", dict(args, topLevelId=f.level["id"]), **opts)
+    preview = f.unchanged("create_stairs", args, preview=True, **opts)
+    created = f.make("create_stairs", **args)
+    for d in (preview, created):
+        check(len(d["runIds"]) == 1 + landing and len(d["landingIds"]) == int(landing)
+              and d["railingIds"] and d["stairsId"] in d["ids"], f"wrong stair parts: {d}")
+        check(d["treadMm"] > 0 and d["risers"] > 1 and abs(d["risers"]*d["riserMm"]-3000) < 5,
+              f"invalid stair dimensions: {d}")
+    e = f.get(created["stairsId"])
+    check(e["category"] == "Stairs" and e["bboxMm"]["max"][2] >= f.z+2900
+          and e["bboxMm"]["min"][2] <= f.z+200, "no stair spanning both levels")
+    for key in ("runIds", "landingIds", "railingIds"):
+        check(all(f.exists(i) for i in created[key]), f"missing {key}")
+
+
+@case("10_tee", "create_pipes", "tee_into headerId branchPointMm branchId dry_run")
 def tee(f):
-    start, end, center, branch = f.point(), f.point(8000), f.point(4000), f.point(4000, 4000)
-    if "tee_into" in f.c.schemas:
-        props = f.c.props("tee_into")
-        header, = pipe(f, start, end)
-        args = {"headerId" if "headerId" in props else "pipeId": header}
-        if "branchId" in props:
-            args["branchId"], = pipe(f, branch, center)
-        else:
-            args["branchEndMm" if "branchEndMm" in props else "branchPointMm"] = branch
-        f.make("tee_into", **args)
+    tee_run(f, False)
+
+
+@case("10_duct_tee", "create_ducts", "tee_into headerId branchPointMm branchId dry_run")
+def duct_tee(f):
+    tee_run(f, True)
+
+
+def tee_run(f, duct):
+    tool, size = ("create_ducts", "300x200") if duct else ("create_pipes", "100")
+
+    def segment(a, b):
+        eid, = f.make(tool, pointsMm=[a, b], size=size)["segmentIds"]
+        return eid
+
+    header = segment(f.point(), f.point(8000))
+    branch = f.point(4000, 4000)
+    watch = [header]
+    for x in (1, 7999):
+        err = f.unchanged("tee_into", dict(headerId=header, branchPointMm=f.point(x, 4000)), watch=watch)
+        check(re.search(r"[0-9].*mm", str(err), re.I), f"no free length near end: {err}")
+    parallel = segment(f.point(2000, -1500), f.point(6000, -1500))
+    err = f.unchanged("tee_into", dict(headerId=header, branchId=parallel), watch=[header, parallel])
+    check(re.search("angle|90|perpendicular|parallel|orthogonal", str(err), re.I), f"unclear angle error: {err}")
+    args = dict(headerId=header)
+    if duct:
+        args["branchPointMm"] = branch
     else:
-        f.c.need("create_pipes", "splitAt")
-        f.c.need("connect_elements", "thirdId", "fitting")
-        spec = f.c.props("create_pipes")["splitAt"]
-        split = True if spec.get("type") == "boolean" else (
-            [1] if spec.get("items", {}).get("type") == "integer" else [center])
-        a, b = pipe(f, start, center, end, splitAt=split)
-        c, = pipe(f, branch, center)
-        f.make("connect_elements", firstId=a, secondId=b, thirdId=c, nearPointMm=center, fitting="tee")
-    elements = [f.get(i) for i in f.nearby()]
-    pipes = {e["id"] for e in elements if e["category"] == "Pipes"}
-    fittings = [e for e in elements if e["category"] == "Pipe Fittings"]
-    check(len(pipes) == 3 and len(fittings) == 1 and pipes <= neighbors(fittings[0]), "missing three-way tee")
+        args["branchId"] = segment(branch, f.point(4000))
+        watch.append(args["branchId"])
+    preview = f.unchanged("tee_into", args, preview=True, watch=watch)
+    d = f.make("tee_into", **args)
+    for result in (preview, d):
+        check(result["teeId"] in result["ids"] and len(set(result["headerIds"])) in ((1, 2) if duct else (2,))
+              and result["branchId"] == args.get("branchId", result["branchId"]), f"wrong tee result: {result}")
+    headers = set(d["headerIds"])
+    fitting = f.get(d["teeId"])
+    runs = headers | {d["branchId"]}
+    check(header in headers and len(runs) == len(headers)+1 and runs <= neighbors(fitting)
+          and fitting["category"] == ("Duct Fittings" if duct else "Pipe Fittings")
+          and all(d["teeId"] in neighbors(f.get(i)) for i in runs), f"missing tee/tap connections: {d}")
+    # One mm inside the left header at the fitting, including unsplit takeoffs.
+    left = min(headers, key=lambda i: f.get(i)["bboxMm"]["min"][0])
+    loc = f.get(left)["location"]
+    x = min(f.x+4000, max(loc["startMm"][0], loc["endMm"][0])) - f.x - 1
+    err = f.unchanged("tee_into", dict(headerId=left, branchPointMm=f.point(x, -1000)),
+                      watch=sorted(runs | {d["teeId"]}))
+    check(re.search(r"[0-9].*mm", str(err), re.I), f"no free length near fitting: {err}")
 
 
 @case("11_ids", "delete_elements elementIds", "create_walls")
@@ -713,24 +811,36 @@ def alias(f):
     check(not f.exists(wall) and not f.nearby(), "ids alias did not delete wall")
 
 
-@case("11_room_tags", "create_room_tags viewId", "create_rooms", "create_levels createPlanViews", "create_walls")
+@case("11_room_tags", "create_room_tags viewId viewName roomIds tagType retag dry_run",
+      "tag_elements viewId elementIds dry_run", "create_rooms", "create_levels createPlanViews", "create_walls")
 def room_tags(f):
     room_tag(f, "create_room_tags")
 
 
-@case("11_circuit", "assign_circuit", "place_fixtures", "list_loaded_families")
+@case("11_circuit", "assign_circuit elementIds panelId systemType dry_run", "create_walls", "place_fixtures", "list_loaded_families")
 def circuit(f):
     tid = symbol(f, "Electrical Fixtures")
-    eid = f.make("place_fixtures", typeId=tid, levelId=f.level["id"], pointMm=f.point())["id"]
-    props = f.c.props("assign_circuit")
-    args = {"elementIds" if "elementIds" in props else "ids": [eid]}
-    if "systemType" in props:
-        args["systemType"] = "Power"
+    eid = f.make("place_fixtures", typeId=tid, levelId=f.level["id"], pointMm=f.point(2000, 3000))["id"]
+    opts = dict(watch=[eid], categories=["OST_ElectricalCircuit"])
+    args = dict(elementIds=[eid], systemType="Power")
+    before = f.category_ids("OST_ElectricalCircuit")
+    wall = f.wall()
+    failure = f.unchanged("assign_circuit", dict(elementIds=[eid, wall]),
+                          watch=[eid, wall], categories=opts["categories"])
+    check(str(wall) in str(failure), f"unidentified invalid circuit member: {failure}")
+    preview = f.unchanged("assign_circuit", args, preview=True, **opts)
+    # An existing non-panel id must fail even if circuit creation has already run.
+    f.unchanged("assign_circuit", dict(args, panelId=f.level["id"]), **opts)
     d = f.make("assign_circuit", **args)
-    cid = d.get("circuitId") or d.get("id") or d["ids"][0]
-    check(f.get(cid)["category"] == "Electrical Circuits" and eid in f.nearby(), "missing circuit")
-    check(any(p["name"] == "Circuit Number" and p["value"] for p in f.get(eid)["instanceParameters"]),
-          "fixture has no circuit number")
+    for result in (preview, d):
+        check(result["circuitId"] in result["ids"] and "circuitNumber" in result and "panel" in result,
+              f"incomplete circuit: {result}")
+    cid = d["circuitId"]
+    check(f.category_ids("OST_ElectricalCircuit") == before | {cid} and f.exists(cid)
+          and eid in f.nearby(), "missing or extra circuit")
+    # Unpanelled circuits need not have an assigned circuit number.
+    failure = f.unchanged("assign_circuit", args, watch=[eid, cid], categories=opts["categories"])
+    check(str(eid) in str(failure), f"missing already-circuited fixture id: {failure}")
 
 
 @case("dry_run", "create_walls dry_run")
@@ -806,23 +916,16 @@ def endpoints(f):
 
 @case("route_rollback", "route_between fromConnector toConnector", "create_pipes")
 def route_rollback(f):
-    # Outward normals parallel to the new leg's end normals, both stubs inside the gap.
+    # Each stub has one connector that points away from the intended route.
     a, b = f.point(), f.point(8000)
-    left, = pipe(f, a, f.point(2000))
-    right, = pipe(f, f.point(6000), b)
-    originals = [f.get(left), f.get(right)]
-    before = f.nearby()
-    args = dict(fromId=left, toId=right, fromConnector=connector(originals[0], a),
-                toConnector=connector(originals[1], b))
-    body, _ = f.c.raw("route_between", **args)
-    if body["ok"]:
-        check_route(f, body, args)
-        return
-    after = [f.get(left), f.get(right)]
-    check(body["code"] in ("REVIT_FAILURE", "INVALID_GEOMETRY", "NO_CLEAR_ROUTE", "NO_FITTING")
-          and f.nearby() == before and
-          all(x["location"] == y["location"] and not neighbors(y) for x, y in zip(originals, after)),
-          f"overlapping endpoint route committed or changed stubs: {body}")
+    inner_a, inner_b = f.point(2000), f.point(6000)
+    left, = pipe(f, a, inner_a)
+    right, = pipe(f, inner_b, b)
+    source, target = f.get(left), f.get(right)
+    for start, end in ((a, b), (a, inner_b), (inner_a, b)):
+        args = dict(fromId=left, toId=right, fromConnector=connector(source, start),
+                    toConnector=connector(target, end))
+        f.unchanged("route_between", args, code="INVALID_GEOMETRY", watch=[left, right])
 
 
 @case("id_range", "create_walls")
@@ -999,8 +1102,43 @@ def test_route_reports():
               str(f.checks))
 
 
+def test_rollback_checks():
+    class FakeWrite:
+        changed = False
+
+        def raw(self, tool, dry_run):
+            self.changed = True
+            if dry_run:
+                return dict(ok=True, data=dict(dryRun=True, ids=[42])), []
+            return dict(ok=False, code="TAG_FAILED"), []
+
+    for preview in (False, True):
+        for leak in ("none", "area", "category", "geometry", "id"):
+            if leak == "id" and not preview:
+                continue
+            client = FakeWrite()
+            f = Fixture(client, 0)
+            f.nearby = lambda: {1, 2, 3} if client.changed and leak == "area" else {1, 2}
+            f.category_ids = lambda category: {42} if client.changed and leak == "category" else set()
+            f.get = lambda eid: dict(id=eid, moved=client.changed and leak == "geometry")
+            f.exists = lambda eid: eid == 42 and leak == "id"
+            try:
+                f.unchanged("test", {}, preview=preview, watch=[1], categories=["tags"],
+                            code="TAG_FAILED")
+            except AssertionError:
+                if leak == "none":
+                    raise
+            else:
+                check(leak == "none", f"missed {leak} leak, preview={preview}")
+
+
 def self_test():
     rows = []
+    try:
+        test_rollback_checks()
+        rows.append(dict(case="self_rollback", result="PASS", detail=""))
+    except Exception as exc:
+        rows.append(dict(case="self_rollback", result="FAIL", detail=repr(exc)))
     try:
         test_route_reports()
         rows.append(dict(case="self_route", result="PASS", detail=""))
