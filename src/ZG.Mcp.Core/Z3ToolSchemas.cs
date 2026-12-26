@@ -114,6 +114,7 @@ namespace ZG.Mcp.Core
                     ["trayType"] = new JObject { ["type"] = "string", ["description"] = "CableTrayType name." },
                     ["trayTypeId"] = new JObject { ["type"] = "integer", ["description"] = "Optional CableTrayType ElementId." },
                     ["size"] = new JObject { ["type"] = "string", ["description"] = "Tray size WxH in mm (e.g. '300x100')." },
+                    ["diameterMm"] = new JObject { ["type"] = "number", ["description"] = "Optional fallback nominal width in mm (prefer size or widthMm/heightMm)." },
                     ["widthMm"] = new JObject { ["type"] = "number", ["description"] = "Tray width in mm." },
                     ["heightMm"] = new JObject { ["type"] = "number", ["description"] = "Tray height in mm." },
                     ["level"] = new JObject { ["type"] = "string", ["description"] = "Reference level name." },
@@ -229,7 +230,7 @@ namespace ZG.Mcp.Core
             name: "place_mep_equipment",
             description: "Place mechanical, electrical, or plumbing equipment (AHU, FCU, pump, water heater, panel, etc.) at [x,y,z] mm with level, rotation, and optional connection to a pipe/duct. Example: {\"type\":\"FCU: 600 CFM\",\"pointMm\":[3000,2000,2800],\"level\":\"Level 1\"}",
             requiredPermission: PermissionProfile.Model,
-            inputSchema: BuildMepPlacementSchema("MEP equipment", includeHostFace: false));
+            inputSchema: BuildMepPlacementSchema("MEP equipment", includeHostFace: true));
 
         public static readonly ToolSchemaSpec PlaceFixtures = new ToolSchemaSpec(
             name: "place_fixtures",
@@ -336,6 +337,9 @@ namespace ZG.Mcp.Core
                     ["ductType"] = new JObject { ["type"] = "string", ["description"] = "Optional DuctType name for HVAC routes (inferred from start duct or auto-selected with elbow rules when omitted)." },
                     ["pipeType"] = new JObject { ["type"] = "string", ["description"] = "Optional PipeType name for piping routes (inferred from start pipe or auto-selected with elbow rules when omitted)." },
                     ["size"] = new JObject { ["type"] = "string", ["description"] = "Optional size override in mm or inches (e.g. '300x200', '12\"x10\"', '6\"'; inferred from start connector when omitted)." },
+                    ["diameterMm"] = new JObject { ["type"] = "number", ["description"] = "Optional round diameter override in mm (alternative to 'size')." },
+                    ["widthMm"] = new JObject { ["type"] = "number", ["description"] = "Optional rectangular width override in mm (use with heightMm)." },
+                    ["heightMm"] = new JObject { ["type"] = "number", ["description"] = "Optional rectangular height override in mm (use with widthMm)." },
                     ["dry_run"] = DryRunProp()
                 },
                 ["required"] = new JArray("fromId", "toId"),

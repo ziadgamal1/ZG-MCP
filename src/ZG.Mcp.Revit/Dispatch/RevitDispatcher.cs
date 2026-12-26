@@ -184,13 +184,9 @@ namespace ZG.Mcp.Revit.Dispatch
                     _activeDialogWarnings = null;
                 }
 
-                if (dialogWarnings.Count > 0 && result.IsOk)
+                if (dialogWarnings.Count > 0)
                 {
-                    foreach (string w in dialogWarnings)
-                    {
-                        if (!result.Warnings.Contains(w))
-                            result.Warnings.Add(w);
-                    }
+                    result = RevitFailureHelper.AttachDialogWarnings(result, dialogWarnings);
                 }
 
                 item.State.TryComplete();

@@ -183,11 +183,34 @@ namespace ZG.Mcp.Core
             string clientHint,
             CancellationToken cancellationToken)
         {
+            string effectiveClient = !string.IsNullOrWhiteSpace(clientHint) ? clientHint : _lastClientName;
+
+            // A tools/call without a request id is a notification: never execute it; journal it as rejected.
+            if (isNotification)
+            {
+                string notifTool = (paramsToken as JObject)?["name"]?.Type == JTokenType.String
+                    ? (string)((JObject)paramsToken)["name"]
+                    : "(unknown)";
+                var rejected = new AuditEntry
+                {
+                    TimestampUtc = DateTime.UtcNow.ToString("O"),
+                    Client = effectiveClient,
+                    Tool = string.IsNullOrWhiteSpace(notifTool) ? "(unknown)" : notifTool,
+                    Ok = false,
+                    Code = "NOTIFICATION_REJECTED",
+                    DurationMs = 0,
+                    Summary = "Rejected id-less tools/call notification; tools/call requires a request id."
+                };
+                _journal?.Write(rejected);
+                try { _onCallCompleted?.Invoke(rejected); } catch { /* never break on UI listener error */ }
+                return null;
+            }
+
             if (!(paramsToken is JObject paramsObj))
-                return isNotification ? null : CreateErrorObject(idToken, -32602, "Invalid params: tools/call requires an object.");
+                return CreateErrorObject(idToken, -32602, "Invalid params: tools/call requires an object.");
 
             if (paramsObj["name"]?.Type != JTokenType.String || string.IsNullOrWhiteSpace((string)paramsObj["name"]))
-                return isNotification ? null : CreateErrorObject(idToken, -32602, "Invalid params: 'name' must be a non-empty string.");
+                return CreateErrorObject(idToken, -32602, "Invalid params: 'name' must be a non-empty string.");
 
             string toolName = (string)paramsObj["name"];
             JObject arguments;
@@ -201,10 +224,9 @@ namespace ZG.Mcp.Core
             }
             else
             {
-                return isNotification ? null : CreateErrorObject(idToken, -32602, "Invalid params: 'arguments' must be a JSON object.");
+                return CreateErrorObject(idToken, -32602, "Invalid params: 'arguments' must be a JSON object.");
             }
 
-            string effectiveClient = !string.IsNullOrWhiteSpace(clientHint) ? clientHint : _lastClientName;
             var sw = Stopwatch.StartNew();
             ToolResult result;
 
@@ -226,6 +248,10 @@ namespace ZG.Mcp.Core
                         $"Tool '{tool.Name}' requires '{PermissionProfiles.ToDisplayName(tool.RequiredPermission)}' permission, but Revit is set to '{PermissionProfiles.ToDisplayName(activeProfile)}'.",
                         $"In Revit, open Add-Ins tab -> ZG MCP -> Permission Profile and switch to '{PermissionProfiles.ToDisplayName(tool.RequiredPermission)}' or higher, then retry.");
                 }
+                else if (!ToolArgumentValidator.ValidateAndNormalize(arguments, tool.InputSchema, out JObject normalizedArgs, out ToolResult validationErr))
+                {
+                    result = validationErr;
+                }
                 else
                 {
                     var ctx = new ToolExecutionContext
@@ -237,7 +263,7 @@ namespace ZG.Mcp.Core
 
                     try
                     {
-                        result = await tool.Handler(arguments, ctx).ConfigureAwait(false)
+                        result = await tool.Handler(normalizedArgs, ctx).ConfigureAwait(false)
                             ?? ToolResult.Error("TOOL_ERROR", "Tool returned null result.", "Check the Revit Activity Log.");
                     }
                     catch (Exception ex)
@@ -261,9 +287,6 @@ namespace ZG.Mcp.Core
 
             _journal?.Write(entry);
             try { _onCallCompleted?.Invoke(entry); } catch { /* never break response on UI listener error */ }
-
-            if (isNotification)
-                return null;
 
             return CreateResultObject(idToken, result.ToMcpCallResult(_options.MaxResultBytes));
         }

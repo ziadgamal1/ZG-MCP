@@ -222,18 +222,32 @@ namespace ZG.Mcp.Revit.Tools
             return true;
         }
 
-        public static List<ElementId> ParseElementIds(JToken token)
+        public static bool TryParseElementIds(
+            JToken token,
+            string paramName,
+            out List<ElementId> ids,
+            out bool wasProvided,
+            out ToolResult error)
         {
-            var ids = new List<ElementId>();
-            if (token is JArray arr)
-            {
-                foreach (JToken t in arr)
-                {
-                    try { ids.Add(RevitCompat.CreateElementId(t.Value<long>())); }
-                    catch { }
-                }
-            }
-            return ids;
+            ids = new List<ElementId>();
+            if (!ElementIdParser.TryParse(token, paramName, RevitCompat.Supports64BitIds, out List<long> rawIds, out wasProvided, out error))
+                return false;
+
+            foreach (long raw in rawIds)
+                ids.Add(RevitCompat.CreateElementId(raw));
+            return true;
+        }
+
+        public static ToolResult BuildMissingElementsError(IReadOnlyList<long> missingIds, string paramName = "elementIds")
+        {
+            string preview = string.Join(", ", missingIds.Take(10));
+            if (missingIds.Count > 10)
+                preview += $" (+{missingIds.Count - 10} more)";
+            return ToolResult.Error(
+                "NOT_FOUND",
+                $"Element id(s) in '{paramName}' not found: {preview}.",
+                "Verify ids with find_elements and retry; nothing was changed.",
+                new JObject { ["missingIds"] = new JArray(missingIds) });
         }
 
         public static XYZ ToXyzFeet(Vec3Mm mm) =>

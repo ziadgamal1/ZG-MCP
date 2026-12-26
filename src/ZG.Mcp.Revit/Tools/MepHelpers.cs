@@ -152,35 +152,98 @@ namespace ZG.Mcp.Revit.Tools
 
         public static void ApplyCurveSize(MEPCurve curve, MepSizeSpec size)
         {
-            if (curve == null || size == null) return;
+            TryApplyCurveSize(curve, size, out _);
+        }
+
+        public static bool TryApplyCurveSize(MEPCurve curve, MepSizeSpec size, out string error)
+        {
+            error = null;
+            if (curve == null || size == null)
+            {
+                error = "Missing curve or size.";
+                return false;
+            }
 
             if (curve is Pipe)
             {
-                SetDoubleParam(curve, BuiltInParameter.RBS_PIPE_DIAMETER_PARAM, UnitConverter.MmToFeet(size.NominalMaxDimensionMm));
+                return TrySetDoubleParam(curve, BuiltInParameter.RBS_PIPE_DIAMETER_PARAM, UnitConverter.MmToFeet(size.NominalMaxDimensionMm), "Diameter", out error);
             }
-            else if (curve is Conduit)
+            if (curve is Conduit)
             {
-                SetDoubleParam(curve, BuiltInParameter.RBS_CONDUIT_DIAMETER_PARAM, UnitConverter.MmToFeet(size.NominalMaxDimensionMm));
+                return TrySetDoubleParam(curve, BuiltInParameter.RBS_CONDUIT_DIAMETER_PARAM, UnitConverter.MmToFeet(size.NominalMaxDimensionMm), "Diameter", out error);
             }
-            else if (curve is CableTray)
+            if (curve is CableTray)
             {
                 double w = size.Shape == MepShapeKind.Rectangular ? size.WidthMm : size.DiameterMm;
                 double h = size.Shape == MepShapeKind.Rectangular ? size.HeightMm : Math.Max(50.0, size.DiameterMm * 0.5);
-                SetDoubleParam(curve, BuiltInParameter.RBS_CABLETRAY_WIDTH_PARAM, UnitConverter.MmToFeet(w));
-                SetDoubleParam(curve, BuiltInParameter.RBS_CABLETRAY_HEIGHT_PARAM, UnitConverter.MmToFeet(h));
+                if (!TrySetDoubleParam(curve, BuiltInParameter.RBS_CABLETRAY_WIDTH_PARAM, UnitConverter.MmToFeet(w), "Width", out error))
+                    return false;
+                return TrySetDoubleParam(curve, BuiltInParameter.RBS_CABLETRAY_HEIGHT_PARAM, UnitConverter.MmToFeet(h), "Height", out error);
             }
-            else if (curve is Duct)
+            if (curve is Duct)
             {
                 if (size.Shape == MepShapeKind.Round)
                 {
-                    SetDoubleParam(curve, BuiltInParameter.RBS_CURVE_DIAMETER_PARAM, UnitConverter.MmToFeet(size.DiameterMm));
+                    return TrySetDoubleParam(curve, BuiltInParameter.RBS_CURVE_DIAMETER_PARAM, UnitConverter.MmToFeet(size.DiameterMm), "Diameter", out error);
                 }
-                else
+                if (!TrySetDoubleParam(curve, BuiltInParameter.RBS_CURVE_WIDTH_PARAM, UnitConverter.MmToFeet(size.WidthMm), "Width", out error))
+                    return false;
+                return TrySetDoubleParam(curve, BuiltInParameter.RBS_CURVE_HEIGHT_PARAM, UnitConverter.MmToFeet(size.HeightMm), "Height", out error);
+            }
+
+            error = $"Unsupported MEP curve type '{curve.GetType().Name}'.";
+            return false;
+        }
+
+        public static List<long> GetConnectedPipeIdsAtEnd(Pipe pipe, XYZ endPointFeet, HashSet<long> selectedPipeIds)
+        {
+            var result = new List<long>();
+            if (pipe == null || endPointFeet == null || selectedPipeIds == null || selectedPipeIds.Count == 0)
+                return result;
+
+            Connector startConn = FindClosestConnector(pipe, endPointFeet, openOnly: false);
+            if (startConn == null || !startConn.IsConnected)
+                return result;
+
+            long selfId = RevitCompat.GetIdValue(pipe.Id);
+            var visitedElements = new HashSet<long> { selfId };
+            var foundPipes = new HashSet<long>();
+            var queue = new Queue<Connector>();
+            queue.Enqueue(startConn);
+
+            while (queue.Count > 0)
+            {
+                Connector curr = queue.Dequeue();
+                foreach (Connector other in curr.AllRefs)
                 {
-                    SetDoubleParam(curve, BuiltInParameter.RBS_CURVE_WIDTH_PARAM, UnitConverter.MmToFeet(size.WidthMm));
-                    SetDoubleParam(curve, BuiltInParameter.RBS_CURVE_HEIGHT_PARAM, UnitConverter.MmToFeet(size.HeightMm));
+                    if (other?.Owner == null || other.Owner is MEPSystem) continue;
+                    long ownerId = RevitCompat.GetIdValue(other.Owner.Id);
+                    if (ownerId == selfId) continue;
+
+                    if (selectedPipeIds.Contains(ownerId))
+                    {
+                        if (foundPipes.Add(ownerId))
+                            result.Add(ownerId);
+                        continue;
+                    }
+
+                    // Traverse through intermediate fittings/accessories (elbows, couplings, reducers, tees, valves),
+                    // but do not cross unselected MEPCurve segments.
+                    if (other.Owner is MEPCurve)
+                        continue;
+
+                    if (visitedElements.Add(ownerId))
+                    {
+                        foreach (Connector nextConn in GetConnectors(other.Owner))
+                        {
+                            if (nextConn != null && nextConn.IsConnected)
+                                queue.Enqueue(nextConn);
+                        }
+                    }
                 }
             }
+
+            return result;
         }
 
         public static double GetCurveNominalSizeMm(MEPCurve curve)
@@ -541,10 +604,37 @@ namespace ZG.Mcp.Revit.Tools
 
         public static bool SetDoubleParam(Element el, BuiltInParameter bip, double val)
         {
+            return TrySetDoubleParam(el, bip, val, bip.ToString(), out _);
+        }
+
+        public static bool TrySetDoubleParam(Element el, BuiltInParameter bip, double val, string label, out string error)
+        {
+            error = null;
             Parameter p = el.get_Parameter(bip);
-            if (p == null || p.IsReadOnly) return false;
-            p.Set(val);
-            return true;
+            if (p == null)
+            {
+                error = $"Parameter '{label}' is not available on this element (check round vs rectangular profile).";
+                return false;
+            }
+            if (p.IsReadOnly)
+            {
+                error = $"Parameter '{label}' is read-only.";
+                return false;
+            }
+            try
+            {
+                if (!p.Set(val))
+                {
+                    error = $"Revit refused to set '{label}' to requested size.";
+                    return false;
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = $"Revit rejected '{label}': {ex.Message}";
+                return false;
+            }
         }
 
         public static List<Vec3Mm> ApplyOptionalLevelOffset(List<Vec3Mm> points, Level level, double? offsetMm)

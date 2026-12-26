@@ -272,8 +272,10 @@ namespace ZG.Mcp.Revit.Tools
                         return ToolResult.Error("INVALID_PARAMS", "Elevation requires 'pointMm': [x, y, z] in mm.", "Pass e.g. pointMm: [5000, 5000, 0], direction: \"north\".");
                     }
 
-                    ViewPlan hostPlan = uiApp.ActiveUIDocument?.ActiveView as ViewPlan
-                        ?? new FilteredElementCollector(doc)
+                    View activeView = uiApp.ActiveUIDocument?.ActiveView;
+                    ViewPlan hostPlan = (activeView is ViewPlan activePlan && activePlan.Document != null && activePlan.Document.Equals(doc))
+                        ? activePlan
+                        : new FilteredElementCollector(doc)
                             .OfClass(typeof(ViewPlan))
                             .Cast<ViewPlan>()
                             .FirstOrDefault(v => !v.IsTemplate && v.ViewType == ViewType.FloorPlan);
@@ -676,7 +678,19 @@ namespace ZG.Mcp.Revit.Tools
             if (mode != "isolate" && mode != "hide" && mode != "reset")
                 return ToolResult.Error("INVALID_PARAMS", $"Invalid mode '{mode}'.", "Use isolate, hide, or reset.");
 
-            List<ElementId> elemIds = ParseElementIds(args?["elementIds"]);
+            if (!RevitModellingHelpers.TryParseElementIds(args?["elementIds"], "elementIds", out List<ElementId> elemIds, out bool hasElemIds, out ToolResult idErr))
+                return idErr;
+
+            if (hasElemIds && elemIds.Count == 0)
+                return ToolResult.Error("INVALID_PARAMS", "'elementIds' was provided as an empty array; refusing to fall back to categories.", "Provide at least one element id or omit 'elementIds'.");
+
+            if (elemIds.Count > 0)
+            {
+                var missingIds = elemIds.Where(id => doc.GetElement(id) == null).Select(RevitCompat.GetIdValue).ToList();
+                if (missingIds.Count > 0)
+                    return RevitModellingHelpers.BuildMissingElementsError(missingIds, "elementIds");
+            }
+
             var catIds = new List<ElementId>();
             var unresolvedCats = new List<string>();
             if (args?["categories"] is JArray catArr)
@@ -750,7 +764,18 @@ namespace ZG.Mcp.Revit.Tools
             if (widthPx < 256) widthPx = 256;
             if (widthPx > 2048) widthPx = 2048;
 
-            List<ElementId> highlightIds = ParseElementIds(args?["highlight_ids"]);
+            if (!RevitModellingHelpers.TryParseElementIds(args?["highlight_ids"], "highlight_ids", out List<ElementId> highlightIds, out bool hasHighlightIds, out ToolResult idErr))
+                return idErr;
+
+            if (hasHighlightIds && highlightIds.Count == 0)
+                return ToolResult.Error("INVALID_PARAMS", "'highlight_ids' was provided as an empty array.", "Provide at least one element id or omit 'highlight_ids'.");
+
+            if (highlightIds.Count > 0)
+            {
+                var missingIds = highlightIds.Where(id => doc.GetElement(id) == null).Select(RevitCompat.GetIdValue).ToList();
+                if (missingIds.Count > 0)
+                    return RevitModellingHelpers.BuildMissingElementsError(missingIds, "highlight_ids");
+            }
 
             BboxMm regionMm = null;
             JToken regMinTok = args?["regionMinMm"];
@@ -1071,9 +1096,25 @@ namespace ZG.Mcp.Revit.Tools
                 return true;
             }
 
-            List<ElementId> elemIds = ParseElementIds(args?["elementIds"]);
+            if (!RevitModellingHelpers.TryParseElementIds(args?["elementIds"], "elementIds", out List<ElementId> elemIds, out bool hasElemIds, out ToolResult idErr))
+            {
+                error = idErr;
+                return false;
+            }
+            if (hasElemIds && elemIds.Count == 0)
+            {
+                error = ToolResult.Error("INVALID_PARAMS", "'elementIds' was provided as an empty array.", "Provide at least one element id or omit 'elementIds'.");
+                return false;
+            }
             if (elemIds.Count == 0)
                 return true;
+
+            var missingIds = elemIds.Where(id => doc.GetElement(id) == null).Select(RevitCompat.GetIdValue).ToList();
+            if (missingIds.Count > 0)
+            {
+                error = RevitModellingHelpers.BuildMissingElementsError(missingIds, "elementIds");
+                return false;
+            }
 
             var boxes = new List<BboxMm>();
             foreach (ElementId eid in elemIds)
@@ -1317,20 +1358,6 @@ namespace ZG.Mcp.Revit.Tools
         {
             try { return v.Discipline.ToString(); }
             catch { return null; }
-        }
-
-        private static List<ElementId> ParseElementIds(JToken token)
-        {
-            var ids = new List<ElementId>();
-            if (token is JArray arr)
-            {
-                foreach (JToken t in arr)
-                {
-                    try { ids.Add(RevitCompat.CreateElementId(t.Value<long>())); }
-                    catch { }
-                }
-            }
-            return ids;
         }
 
         private static bool TryParseVec3Mm(JToken token, out Vec3Mm vec)

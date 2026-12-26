@@ -249,8 +249,36 @@ namespace ZG.Mcp.Revit.Tools
                     : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ZG-MCP", "exports");
             }
 
+            if (!RevitModellingHelpers.TryParseElementIds(args?["viewIds"], "viewIds", out List<ElementId> explicitViewIds, out bool hasViewIds, out ToolResult viewIdErr))
+                return viewIdErr;
+
             var targetViews = new List<View>();
-            if (allSheets)
+            if (hasViewIds)
+            {
+                if (explicitViewIds.Count == 0)
+                    return ToolResult.Error("INVALID_PARAMS", "'viewIds' was provided as an empty array; refusing to fall back to allSheets or full model.", "Provide at least one view/sheet id or omit 'viewIds'.");
+
+                var missingIds = new List<long>();
+                foreach (ElementId eid in explicitViewIds)
+                {
+                    Element el = doc.GetElement(eid);
+                    if (el == null)
+                    {
+                        missingIds.Add(RevitCompat.GetIdValue(eid));
+                    }
+                    else if (el is View v && !v.IsTemplate)
+                    {
+                        targetViews.Add(v);
+                    }
+                    else
+                    {
+                        return ToolResult.Error("INVALID_VIEW", $"Element {RevitCompat.GetIdValue(eid)} is not an exportable non-template view.", "Pass valid view or sheet ids from list_views / list_sheets.");
+                    }
+                }
+                if (missingIds.Count > 0)
+                    return RevitModellingHelpers.BuildMissingElementsError(missingIds, "viewIds");
+            }
+            else if (allSheets)
             {
                 targetViews = new FilteredElementCollector(doc)
                     .OfClass(typeof(ViewSheet))
@@ -259,14 +287,6 @@ namespace ZG.Mcp.Revit.Tools
                     .OrderBy(s => s.SheetNumber, StringComparer.OrdinalIgnoreCase)
                     .Cast<View>()
                     .ToList();
-            }
-            else
-            {
-                foreach (ElementId eid in RevitModellingHelpers.ParseElementIds(args?["viewIds"]))
-                {
-                    if (doc.GetElement(eid) is View v && !v.IsTemplate)
-                        targetViews.Add(v);
-                }
             }
 
             if ((format == "pdf" || format == "dwg") && targetViews.Count == 0)
@@ -318,6 +338,7 @@ namespace ZG.Mcp.Revit.Tools
                     $"[DRY RUN] Validated {exportPlan.Count} ISO 19650 {format.ToUpperInvariant()} export(s) into '{folder}'.",
                     new JObject
                     {
+                        ["document"] = doc.Title,
                         ["dryRun"] = true,
                         ["format"] = format,
                         ["folder"] = folder,
@@ -406,6 +427,7 @@ namespace ZG.Mcp.Revit.Tools
                 $"Exported {written.Count} {format.ToUpperInvariant()} file(s) with ISO 19650 naming to '{folder}'.",
                 new JObject
                 {
+                    ["document"] = doc.Title,
                     ["format"] = format,
                     ["folder"] = folder,
                     ["files"] = written

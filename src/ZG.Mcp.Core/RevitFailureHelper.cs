@@ -77,5 +77,36 @@ namespace ZG.Mcp.Core
                 return $"Dismissed Revit dialog '{id}'.";
             return $"Dismissed Revit dialog '{id}': {text.Trim()}";
         }
+
+        public static ToolResult AttachDialogWarnings(ToolResult result, IReadOnlyList<string> dialogWarnings)
+        {
+            if (result == null || dialogWarnings == null || dialogWarnings.Count == 0)
+                return result;
+
+            var distinct = new List<string>();
+            foreach (string w in dialogWarnings)
+            {
+                if (!string.IsNullOrWhiteSpace(w) && !distinct.Contains(w))
+                    distinct.Add(w);
+            }
+            if (distinct.Count == 0)
+                return result;
+
+            if (result.IsOk)
+            {
+                foreach (string w in distinct)
+                {
+                    if (!result.Warnings.Contains(w))
+                        result.Warnings.Add(w);
+                }
+                return result;
+            }
+
+            string appended = string.IsNullOrWhiteSpace(result.Message)
+                ? string.Join(" ", distinct)
+                : result.Message + " " + string.Join(" ", distinct);
+
+            return ToolResult.Error(result.Code, appended, result.Fix, result.Data);
+        }
     }
 }

@@ -46,16 +46,24 @@ namespace ZG.Mcp.Revit.Tools
             if (view == null) return vErr;
 
             List<Element> targets = new List<Element>();
-            List<ElementId> explicitIds = RevitModellingHelpers.ParseElementIds(args?["elementIds"]);
+            if (!RevitModellingHelpers.TryParseElementIds(args?["elementIds"], "elementIds", out List<ElementId> explicitIds, out bool hasElemIds, out ToolResult idErr))
+                return idErr;
             string categoryFilter = args?["category"]?.Value<string>()?.Trim();
 
-            if (explicitIds.Count > 0)
+            if (hasElemIds)
             {
+                if (explicitIds.Count == 0)
+                    return ToolResult.Error("INVALID_PARAMS", "'elementIds' was provided as an empty array; refusing to fall back to category.", "Provide at least one element id or omit 'elementIds'.");
+
+                var missingIds = new List<long>();
                 foreach (ElementId id in explicitIds)
                 {
                     Element el = doc.GetElement(id);
-                    if (el != null) targets.Add(el);
+                    if (el == null) missingIds.Add(RevitCompat.GetIdValue(id));
+                    else targets.Add(el);
                 }
+                if (missingIds.Count > 0)
+                    return RevitModellingHelpers.BuildMissingElementsError(missingIds, "elementIds");
             }
             else if (!string.IsNullOrEmpty(categoryFilter))
             {
@@ -189,12 +197,17 @@ namespace ZG.Mcp.Revit.Tools
             View view = ResolveTargetView(doc, uiApp, args?["viewId"]?.Value<long?>(), args?["viewName"]?.Value<string>(), out ToolResult vErr);
             if (view == null) return vErr;
 
-            List<ElementId> ids = RevitModellingHelpers.ParseElementIds(args?["elementIds"]);
+            if (!RevitModellingHelpers.TryParseElementIds(args?["elementIds"], "elementIds", out List<ElementId> ids, out _, out ToolResult idErr))
+                return idErr;
             if (ids.Count < 2)
                 return ToolResult.Error("INVALID_PARAMS", "Provide at least 2 elementIds to dimension.", "Pass e.g. elementIds: [101, 102, 103].");
 
             if (!RevitModellingHelpers.CheckBatchLimit(ids.Count, "dimension references", out ToolResult batchErr))
                 return batchErr;
+
+            var missingIds = ids.Where(id => doc.GetElement(id) == null).Select(RevitCompat.GetIdValue).ToList();
+            if (missingIds.Count > 0)
+                return RevitModellingHelpers.BuildMissingElementsError(missingIds, "elementIds");
 
             Vec3Mm dirVec = RevitModellingHelpers.TryParseVec3Mm(args?["direction"], out Vec3Mm parsedDir)
                 ? parsedDir

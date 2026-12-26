@@ -352,11 +352,21 @@ namespace ZG.Mcp.Revit.Tools
             if (kind == FamilyPlacementKind.ViewBased || kind == FamilyPlacementKind.CurveBasedDetail)
             {
                 long? vid = args?["viewId"]?.Value<long?>();
-                targetView = vid.HasValue
-                    ? doc.GetElement(RevitCompat.CreateElementId(vid.Value)) as View
-                    : uiApp.ActiveUIDocument?.ActiveView;
-                if (targetView == null)
-                    return ToolResult.Error("NO_ACTIVE_VIEW", $"{kind} placement requires an active view or 'viewId'.", "Open a view or pass viewId.");
+                if (vid.HasValue)
+                {
+                    targetView = doc.GetElement(RevitCompat.CreateElementId(vid.Value)) as View;
+                    if (targetView == null)
+                        return ToolResult.Error("VIEW_NOT_FOUND", $"View id {vid.Value} not found in '{doc.Title}'.", "Call list_views to get valid view ids.");
+                }
+                else
+                {
+                    View activeView = uiApp.ActiveUIDocument?.ActiveView;
+                    targetView = (activeView != null && activeView.Document != null && activeView.Document.Equals(doc))
+                        ? activeView
+                        : null;
+                    if (targetView == null)
+                        return ToolResult.Error("NO_ACTIVE_VIEW", $"{kind} placement requires an active view belonging to '{doc.Title}' or explicit 'viewId'.", "Open a view in that document or pass viewId.");
+                }
             }
 
             return RevitTransactionHelper.RunWrite(doc, $"ZG: place '{symbol.Name}'", dryRun, warnings =>
@@ -595,17 +605,60 @@ namespace ZG.Mcp.Revit.Tools
             string catFilter = args?["category"]?.Value<string>()?.Trim();
             string famFilter = args?["familyName"]?.Value<string>()?.Trim();
 
-            var usedSymbolIds = new HashSet<long>();
-            foreach (FamilyInstance fi in new FilteredElementCollector(doc).OfClass(typeof(FamilyInstance)).Cast<FamilyInstance>())
+            // Collect every used type id across ALL elements in the document (tags, annotations,
+            // detail items, nested sub-components, and ElementType references), not just FamilyInstance.
+            var usedTypeIds = new HashSet<long>();
+            foreach (Element el in new FilteredElementCollector(doc).WhereElementIsNotElementType())
             {
-                usedSymbolIds.Add(RevitCompat.GetIdValue(fi.GetTypeId()));
+                if (el == null) continue;
+                ElementId tid = el.GetTypeId();
+                if (RevitCompat.IsValidId(tid))
+                    usedTypeIds.Add(RevitCompat.GetIdValue(tid));
+
+                if (el is FamilyInstance fi)
+                {
+                    foreach (ElementId subId in fi.GetSubComponentIds())
+                    {
+                        Element sub = doc.GetElement(subId);
+                        if (sub != null && RevitCompat.IsValidId(sub.GetTypeId()))
+                            usedTypeIds.Add(RevitCompat.GetIdValue(sub.GetTypeId()));
+                    }
+                }
+            }
+
+            foreach (ElementType et in new FilteredElementCollector(doc).WhereElementIsElementType().Cast<ElementType>())
+            {
+                if (et == null) continue;
+                foreach (Parameter p in et.Parameters)
+                {
+                    if (p == null || p.StorageType != StorageType.ElementId) continue;
+                    ElementId refId = p.AsElementId();
+                    if (RevitCompat.IsValidId(refId))
+                        usedTypeIds.Add(RevitCompat.GetIdValue(refId));
+                }
+
+                if (et is MEPCurveType mct && mct.RoutingPreferenceManager != null)
+                {
+                    foreach (RoutingPreferenceRuleGroupType grp in Enum.GetValues(typeof(RoutingPreferenceRuleGroupType)))
+                    {
+                        int count;
+                        try { count = mct.RoutingPreferenceManager.GetNumberOfRules(grp); }
+                        catch { continue; }
+                        for (int i = 0; i < count; i++)
+                        {
+                            RoutingPreferenceRule rule = mct.RoutingPreferenceManager.GetRule(grp, i);
+                            if (rule != null && RevitCompat.IsValidId(rule.MEPPartId))
+                                usedTypeIds.Add(RevitCompat.GetIdValue(rule.MEPPartId));
+                        }
+                    }
+                }
             }
 
             var unused = new List<FamilySymbol>();
             foreach (FamilySymbol sym in new FilteredElementCollector(doc).OfClass(typeof(FamilySymbol)).Cast<FamilySymbol>())
             {
                 if (sym == null || sym.Family == null || sym.Family.IsInPlace) continue;
-                if (usedSymbolIds.Contains(RevitCompat.GetIdValue(sym.Id))) continue;
+                if (usedTypeIds.Contains(RevitCompat.GetIdValue(sym.Id))) continue;
 
                 if (!string.IsNullOrEmpty(catFilter) &&
                     (sym.Category == null || sym.Category.Name.IndexOf(catFilter, StringComparison.OrdinalIgnoreCase) < 0))
@@ -622,6 +675,7 @@ namespace ZG.Mcp.Revit.Tools
             {
                 return ToolResult.Ok("No unused loadable family types matched the filter.", new JObject
                 {
+                    ["document"] = doc.Title,
                     ["dryRun"] = dryRun,
                     ["purgedCount"] = 0,
                     ["ids"] = new JArray(),
@@ -636,6 +690,18 @@ namespace ZG.Mcp.Revit.Tools
             if (!RevitModellingHelpers.CheckWorksharingEditable(doc, targetIds, out ToolResult wsErr))
                 return wsErr;
 
+            var targetTypeIds = new HashSet<long>(unused.Select(s => RevitCompat.GetIdValue(s.Id)));
+            var targetFamilyIds = new HashSet<long>(unused.Where(s => s.Family != null).Select(s => RevitCompat.GetIdValue(s.Family.Id)));
+
+            // Snapshot dependent element metadata BEFORE Delete so we can detect any unexpected cascade and roll back.
+            var preDeleteMeta = new Dictionary<long, (bool IsAllowedSub, string Label)>();
+            foreach (FamilySymbol sym in unused)
+            {
+                CaptureDependents(doc, sym, targetTypeIds, targetFamilyIds, preDeleteMeta);
+                if (sym.Family != null)
+                    CaptureDependents(doc, sym.Family, targetTypeIds, targetFamilyIds, preDeleteMeta);
+            }
+
             var summaryList = new JArray(unused.Select(s => new JObject
             {
                 ["id"] = RevitCompat.GetIdValue(s.Id),
@@ -646,6 +712,29 @@ namespace ZG.Mcp.Revit.Tools
             return RevitTransactionHelper.RunWrite(doc, $"ZG: purge {unused.Count} unused family type(s)", dryRun, warnings =>
             {
                 ICollection<ElementId> deleted = doc.Delete(targetIds);
+                var deletedInfos = new List<PurgeDeletedElementInfo>(deleted.Count);
+                foreach (ElementId delId in deleted)
+                {
+                    long raw = RevitCompat.GetIdValue(delId);
+                    bool isTargetType = targetTypeIds.Contains(raw);
+                    bool isTargetFamily = targetFamilyIds.Contains(raw);
+                    bool isAllowedSub = false;
+                    string label = null;
+                    if (!isTargetType && !isTargetFamily && preDeleteMeta.TryGetValue(raw, out var meta))
+                    {
+                        isAllowedSub = meta.IsAllowedSub;
+                        label = meta.Label;
+                    }
+                    deletedInfos.Add(new PurgeDeletedElementInfo(raw, isTargetType, isTargetFamily, isAllowedSub, label));
+                }
+
+                List<PurgeDeletedElementInfo> unexpected = PurgeSafetyHelper.FindUnexpectedDeletions(deletedInfos);
+                if (unexpected.Count > 0)
+                {
+                    // Returning an error causes RevitTransactionHelper.RunWrite to roll back the transaction.
+                    return PurgeSafetyHelper.BuildInUseError(unexpected);
+                }
+
                 var deletedIds = new JArray(deleted.Select(RevitCompat.GetIdValue));
 
                 string msg = dryRun
@@ -663,6 +752,44 @@ namespace ZG.Mcp.Revit.Tools
                     },
                     warnings);
             });
+        }
+
+        private static void CaptureDependents(
+            Document doc,
+            Element owner,
+            HashSet<long> targetTypeIds,
+            HashSet<long> targetFamilyIds,
+            Dictionary<long, (bool IsAllowedSub, string Label)> meta)
+        {
+            IList<ElementId> depIds;
+            try { depIds = owner.GetDependentElements(null); }
+            catch { return; }
+
+            if (depIds == null) return;
+            foreach (ElementId depId in depIds)
+            {
+                long raw = RevitCompat.GetIdValue(depId);
+                if (targetTypeIds.Contains(raw) || targetFamilyIds.Contains(raw) || meta.ContainsKey(raw))
+                    continue;
+
+                Element dep = doc.GetElement(depId);
+                if (dep == null) continue;
+
+                bool isAllowedInternalSub =
+                    !(dep is FamilyInstance) &&
+                    !(dep is IndependentTag) &&
+                    !(dep is SpatialElementTag) &&
+                    !(dep is ElementType) &&
+                    !(dep is Family) &&
+                    !(dep is View) &&
+                    dep.Category == null &&
+                    !RevitCompat.IsValidId(dep.OwnerViewId);
+
+                string label = dep.Category != null
+                    ? $"{dep.Category.Name}: {dep.Name}"
+                    : (!string.IsNullOrWhiteSpace(dep.Name) ? dep.Name : dep.GetType().Name);
+                meta[raw] = (isAllowedInternalSub, label);
+            }
         }
 
         // =====================================================================
@@ -808,6 +935,7 @@ namespace ZG.Mcp.Revit.Tools
 
             return new JObject
             {
+                ["document"] = doc.Title,
                 ["familyId"] = RevitCompat.GetIdValue(fam.Id),
                 ["name"] = fam.Name,
                 ["category"] = fam.FamilyCategory?.Name,

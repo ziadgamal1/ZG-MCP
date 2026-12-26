@@ -684,37 +684,26 @@ namespace ZG.Mcp.Revit.Tools
         internal static Document ResolveDocument(UIApplication uiApp, string requestedTitle, out ToolResult error)
         {
             error = null;
-            if (string.IsNullOrWhiteSpace(requestedTitle))
-            {
-                Document active = uiApp.ActiveUIDocument?.Document;
-                if (active != null) return active;
+            Document activeDoc = uiApp.ActiveUIDocument?.Document;
 
-                error = ToolResult.Error(
-                    "NO_ACTIVE_DOCUMENT",
-                    "No active Revit document is open.",
-                    "Open a Revit project or family document and retry.");
-                return null;
-            }
+            var docs = new List<Document>();
+            var infos = new List<OpenDocumentInfo>();
+            int? activeIndex = null;
 
-            var openTitles = new List<string>();
             foreach (Document d in uiApp.Application.Documents)
             {
                 if (d == null || d.IsLinked) continue;
-                openTitles.Add(d.Title);
-                if (d.Title.Equals(requestedTitle, StringComparison.OrdinalIgnoreCase) ||
-                    (!string.IsNullOrEmpty(d.PathName) &&
-                     Path.GetFileName(d.PathName).Equals(requestedTitle, StringComparison.OrdinalIgnoreCase)))
-                {
-                    return d;
-                }
+                int idx = docs.Count;
+                docs.Add(d);
+                infos.Add(new OpenDocumentInfo(idx, d.Title, d.PathName));
+                if (activeDoc != null && d.Equals(activeDoc))
+                    activeIndex = idx;
             }
 
-            string available = openTitles.Count > 0 ? string.Join(", ", openTitles) : "(none)";
-            error = ToolResult.Error(
-                "DOCUMENT_NOT_FOUND",
-                $"Open document '{requestedTitle}' not found.",
-                $"Use one of the currently open documents: {available}.");
-            return null;
+            if (!DocumentResolver.Resolve(infos, activeIndex, requestedTitle, out int matchedIndex, out error))
+                return null;
+
+            return docs[matchedIndex];
         }
 
         internal static bool TryResolveCategoryId(Document doc, string input, out ElementId categoryId)

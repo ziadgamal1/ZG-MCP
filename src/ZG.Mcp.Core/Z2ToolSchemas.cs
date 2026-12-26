@@ -455,7 +455,7 @@ namespace ZG.Mcp.Core
                             {
                                 ["id"] = new JObject { ["type"] = "integer", ["description"] = "ElementId." },
                                 ["name"] = new JObject { ["type"] = "string", ["description"] = "Parameter display name or BuiltInParameter enum name." },
-                                ["value"] = new JObject { ["type"] = "string", ["description"] = "Value as string, number (mm/m²/m³/deg for doubles), or boolean ('true'/'false'). Numeric/boolean JSON values are also accepted." },
+                                ["value"] = new JObject { ["type"] = new JArray("string", "number", "boolean"), ["description"] = "Value as string, number (mm/m²/m³/deg for doubles), or boolean." },
                                 ["type"] = new JObject { ["type"] = "boolean", ["description"] = "If true, set the parameter on the element's ElementType instead of the instance (default false)." }
                             },
                             ["required"] = new JArray("id", "name", "value"),
@@ -463,6 +463,7 @@ namespace ZG.Mcp.Core
                         },
                         ["description"] = "Parameter updates to apply (max 500)."
                     },
+                    ["allowPartial"] = new JObject { ["type"] = "boolean", ["description"] = "If true, commit successful updates even when some fail (default false: roll back all on any failure)." },
                     ["dry_run"] = DryRunProp()
                 },
                 ["required"] = new JArray("updates"),

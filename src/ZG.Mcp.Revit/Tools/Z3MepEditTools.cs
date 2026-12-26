@@ -407,9 +407,14 @@ namespace ZG.Mcp.Revit.Tools
             Document doc = Z0Tools.ResolveDocument(uiApp, args?["document"]?.Value<string>(), out ToolResult docErr);
             if (doc == null) return docErr;
 
-            List<ElementId> seedIds = RevitModellingHelpers.ParseElementIds(args?["elementIds"]);
+            if (!RevitModellingHelpers.TryParseElementIds(args?["elementIds"], "elementIds", out List<ElementId> seedIds, out _, out ToolResult idErr))
+                return idErr;
             if (seedIds.Count == 0)
                 return ToolResult.Error("INVALID_PARAMS", "Provide a non-empty 'elementIds' array.", "Pass pipe/duct/tray/conduit ids.");
+
+            var missingSeeds = seedIds.Where(id => doc.GetElement(id) == null).Select(RevitCompat.GetIdValue).ToList();
+            if (missingSeeds.Count > 0)
+                return RevitModellingHelpers.BuildMissingElementsError(missingSeeds, "elementIds");
 
             bool wholeRun = args?["wholeRun"]?.Value<bool?>() ?? false;
             bool dryRun = args?["dry_run"]?.Value<bool?>() ?? false;
@@ -429,7 +434,6 @@ namespace ZG.Mcp.Revit.Tools
             if (wholeRun)
             {
                 Element startEl = doc.GetElement(seedIds[0]);
-                if (startEl == null) return ToolResult.Error("NOT_FOUND", $"Element {RevitCompat.GetIdValue(seedIds[0])} not found.", "Verify id with find_elements.");
                 List<Element> walked = MepHelpers.WalkConnectedElements(doc, startEl, 500, out _, out _);
                 foreach (Element e in walked)
                 {
@@ -451,6 +455,41 @@ namespace ZG.Mcp.Revit.Tools
             if (!RevitModellingHelpers.CheckBatchLimit(curves.Count, "MEP segments", out ToolResult batchErr))
                 return batchErr;
 
+            List<SlopedPipeUpdate> slopePlan = null;
+            var pipesById = new Dictionary<long, Pipe>();
+            if (hasSlope)
+            {
+                var pipes = curves.OfType<Pipe>().ToList();
+                if (pipes.Count == 0)
+                {
+                    return ToolResult.Error(
+                        "INVALID_ELEMENT",
+                        "Slope can only be applied to Pipe elements, but none of the selected segments are pipes.",
+                        "Select Pipe element(s) or omit slopePermille/slopePercent.");
+                }
+
+                var selectedPipeIds = new HashSet<long>(pipes.Select(p => RevitCompat.GetIdValue(p.Id)));
+                var pipeInputs = new List<PipeSegmentInput>();
+                foreach (Pipe pipe in pipes)
+                {
+                    long pid = RevitCompat.GetIdValue(pipe.Id);
+                    pipesById[pid] = pipe;
+                    if (!(pipe.Location is LocationCurve lc) || !(lc.Curve is Line line))
+                        continue;
+
+                    XYZ p0 = line.GetEndPoint(0);
+                    XYZ p1 = line.GetEndPoint(1);
+                    var v0 = new Vec3Mm(UnitConverter.FeetToMm(p0.X, 4), UnitConverter.FeetToMm(p0.Y, 4), UnitConverter.FeetToMm(p0.Z, 4));
+                    var v1 = new Vec3Mm(UnitConverter.FeetToMm(p1.X, 4), UnitConverter.FeetToMm(p1.Y, 4), UnitConverter.FeetToMm(p1.Z, 4));
+                    List<long> conn0 = MepHelpers.GetConnectedPipeIdsAtEnd(pipe, p0, selectedPipeIds);
+                    List<long> conn1 = MepHelpers.GetConnectedPipeIdsAtEnd(pipe, p1, selectedPipeIds);
+                    pipeInputs.Add(new PipeSegmentInput(pid, v0, v1, conn0, conn1));
+                }
+
+                if (!SlopeRunPlanner.TryPlan(pipeInputs, slopePermille, out slopePlan, out ToolResult planErr))
+                    return planErr;
+            }
+
             if (!RevitModellingHelpers.CheckWorksharingEditable(doc, curves.Select(c => c.Id), out ToolResult wsErr))
                 return wsErr;
 
@@ -458,38 +497,72 @@ namespace ZG.Mcp.Revit.Tools
             {
                 int sizedCount = 0;
                 int slopedCount = 0;
+                var sizeErrors = new JArray();
+                var slopeErrors = new JArray();
 
                 if (size != null)
                 {
                     foreach (MEPCurve c in curves)
                     {
-                        MepHelpers.ApplyCurveSize(c, size);
-                        sizedCount++;
+                        if (MepHelpers.TryApplyCurveSize(c, size, out string sizeFail))
+                        {
+                            sizedCount++;
+                        }
+                        else
+                        {
+                            sizeErrors.Add(new JObject
+                            {
+                                ["id"] = RevitCompat.GetIdValue(c.Id),
+                                ["reason"] = sizeFail
+                            });
+                        }
                     }
                 }
 
-                if (hasSlope)
+                if (hasSlope && slopePlan != null)
                 {
-                    // Walk pipes in order, keeping the first pipe's start elevation fixed.
-                    double? anchorZMm = null;
-                    foreach (MEPCurve c in curves)
+                    foreach (SlopedPipeUpdate upd in slopePlan)
                     {
-                        if (!(c is Pipe pipe)) continue;
-                        if (!(pipe.Location is LocationCurve lc) || !(lc.Curve is Line line)) continue;
-
-                        XYZ p0 = line.GetEndPoint(0);
-                        XYZ p1 = line.GetEndPoint(1);
-                        Vec3Mm v0 = new Vec3Mm(UnitConverter.FeetToMm(p0.X, 4), UnitConverter.FeetToMm(p0.Y, 4), anchorZMm ?? UnitConverter.FeetToMm(p0.Z, 4));
-                        Vec3Mm v1 = new Vec3Mm(UnitConverter.FeetToMm(p1.X, 4), UnitConverter.FeetToMm(p1.Y, 4), UnitConverter.FeetToMm(p1.Z, 4));
-
-                        List<Vec3Mm> sloped = MepMath.ApplySlopeKeepingStartFixed(new[] { v0, v1 }, slopePermille);
-                        anchorZMm = sloped[1].Z;
-
-                        lc.Curve = Line.CreateBound(
-                            RevitModellingHelpers.ToXyzFeet(sloped[0]),
-                            RevitModellingHelpers.ToXyzFeet(sloped[1]));
-                        slopedCount++;
+                        if (!pipesById.TryGetValue(upd.Id, out Pipe pipe) || !(pipe.Location is LocationCurve lc))
+                            continue;
+                        try
+                        {
+                            XYZ newStart = RevitModellingHelpers.ToXyzFeet(upd.NewStartMm);
+                            XYZ newEnd = RevitModellingHelpers.ToXyzFeet(upd.NewEndMm);
+                            lc.Curve = Line.CreateBound(newStart, newEnd);
+                            slopedCount++;
+                        }
+                        catch (Exception ex)
+                        {
+                            slopeErrors.Add(new JObject
+                            {
+                                ["id"] = upd.Id,
+                                ["reason"] = ex.Message
+                            });
+                        }
                     }
+                }
+
+                if (sizeErrors.Count > 0)
+                    warnings.Add($"{sizeErrors.Count} segment(s) could not be resized (see data.sizeErrors).");
+                if (slopeErrors.Count > 0)
+                    warnings.Add($"{slopeErrors.Count} pipe(s) could not be sloped (see data.slopeErrors).");
+
+                if (sizedCount == 0 && slopedCount == 0 && (sizeErrors.Count > 0 || slopeErrors.Count > 0))
+                {
+                    string firstReason = (sizeErrors.Count > 0 ? sizeErrors[0]["reason"] : slopeErrors[0]["reason"])?.Value<string>()
+                        ?? "Revit rejected all requested size/slope updates.";
+                    return ToolResult.Error(
+                        "SIZE_SLOPE_FAILED",
+                        $"0/{curves.Count} MEP segment(s) updated. First error: {firstReason}",
+                        "Nothing was changed in the model. Check segment profile/read-only state and retry.",
+                        new JObject
+                        {
+                            ["sizedCount"] = 0,
+                            ["slopedCount"] = 0,
+                            ["sizeErrors"] = sizeErrors,
+                            ["slopeErrors"] = slopeErrors
+                        });
                 }
 
                 return ToolResult.Ok(
@@ -499,7 +572,9 @@ namespace ZG.Mcp.Revit.Tools
                         ["ids"] = new JArray(curves.Select(c => RevitCompat.GetIdValue(c.Id))),
                         ["sizedCount"] = sizedCount,
                         ["slopedCount"] = slopedCount,
-                        ["slopePermille"] = hasSlope ? (JToken)slopePermille : JValue.CreateNull()
+                        ["slopePermille"] = hasSlope ? (JToken)slopePermille : JValue.CreateNull(),
+                        ["sizeErrors"] = sizeErrors,
+                        ["slopeErrors"] = slopeErrors
                     },
                     warnings);
             });
@@ -521,7 +596,25 @@ namespace ZG.Mcp.Revit.Tools
             string systemFilter = args?["system"]?.Value<string>()?.Trim();
             List<Element> targets = new List<Element>();
 
-            if (!string.IsNullOrEmpty(systemFilter))
+            if (!RevitModellingHelpers.TryParseElementIds(args?["elementIds"], "elementIds", out List<ElementId> explicitIds, out bool hasElemIds, out ToolResult idErr))
+                return idErr;
+
+            if (hasElemIds)
+            {
+                if (explicitIds.Count == 0)
+                    return ToolResult.Error("INVALID_PARAMS", "'elementIds' was provided as an empty array; refusing to fall back to system filter.", "Provide at least one element id or omit 'elementIds'.");
+
+                var missingIds = new List<long>();
+                foreach (ElementId id in explicitIds)
+                {
+                    Element el = doc.GetElement(id);
+                    if (el == null) missingIds.Add(RevitCompat.GetIdValue(id));
+                    else targets.Add(el);
+                }
+                if (missingIds.Count > 0)
+                    return RevitModellingHelpers.BuildMissingElementsError(missingIds, "elementIds");
+            }
+            else if (!string.IsNullOrEmpty(systemFilter))
             {
                 foreach (MEPCurve mc in new FilteredElementCollector(doc).OfClass(typeof(MEPCurve)).Cast<MEPCurve>())
                 {
@@ -533,11 +626,7 @@ namespace ZG.Mcp.Revit.Tools
             }
             else
             {
-                foreach (ElementId id in RevitModellingHelpers.ParseElementIds(args?["elementIds"]))
-                {
-                    Element el = doc.GetElement(id);
-                    if (el != null) targets.Add(el);
-                }
+                return ToolResult.Error("INVALID_PARAMS", "Provide 'elementIds' or 'system'.", "Pass pipe/duct elementIds or an existing system name.");
             }
 
             if (targets.Count == 0)
@@ -619,9 +708,14 @@ namespace ZG.Mcp.Revit.Tools
             Document doc = Z0Tools.ResolveDocument(uiApp, args?["document"]?.Value<string>(), out ToolResult docErr);
             if (doc == null) return docErr;
 
-            List<ElementId> seedIds = RevitModellingHelpers.ParseElementIds(args?["elementIds"]);
+            if (!RevitModellingHelpers.TryParseElementIds(args?["elementIds"], "elementIds", out List<ElementId> seedIds, out _, out ToolResult idErr))
+                return idErr;
             if (seedIds.Count == 0)
                 return ToolResult.Error("INVALID_PARAMS", "Provide a non-empty 'elementIds' array.", "Pass pipe or duct element ids.");
+
+            var missingIds = seedIds.Where(id => doc.GetElement(id) == null).Select(RevitCompat.GetIdValue).ToList();
+            if (missingIds.Count > 0)
+                return RevitModellingHelpers.BuildMissingElementsError(missingIds, "elementIds");
 
             // Resolve generic support/hanger FamilySymbol; on error list loaded families containing "hanger" or "support".
             long? supTypeId = args?["supportTypeId"]?.Value<long?>();

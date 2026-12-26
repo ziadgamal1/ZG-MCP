@@ -9,6 +9,13 @@ namespace ZG.Mcp.Revit.Compat
     /// </summary>
     public static class RevitCompat
     {
+        public static bool Supports64BitIds =>
+#if REVIT2024_OR_GREATER
+            true;
+#else
+            false;
+#endif
+
         public static long GetIdValue(ElementId id)
         {
             if (id == null) return -1L;

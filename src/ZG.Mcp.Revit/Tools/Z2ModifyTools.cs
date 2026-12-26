@@ -45,18 +45,17 @@ namespace ZG.Mcp.Revit.Tools
             if (doc == null) return docErr;
 
             string op = args?["operation"]?.Value<string>()?.Trim().ToLowerInvariant();
-            List<ElementId> ids = RevitModellingHelpers.ParseElementIds(args?["elementIds"]);
+            if (!RevitModellingHelpers.TryParseElementIds(args?["elementIds"], "elementIds", out List<ElementId> ids, out _, out ToolResult idErr))
+                return idErr;
             if (ids.Count == 0)
                 return ToolResult.Error("INVALID_PARAMS", "Provide a non-empty 'elementIds' array.", "Call find_elements to get valid element ids.");
 
             if (!RevitModellingHelpers.CheckBatchLimit(ids.Count, "elements", out ToolResult batchErr))
                 return batchErr;
 
-            foreach (ElementId id in ids)
-            {
-                if (doc.GetElement(id) == null)
-                    return ToolResult.Error("NOT_FOUND", $"Element {RevitCompat.GetIdValue(id)} not found.", "Verify elementIds with find_elements.");
-            }
+            var missingIds = ids.Where(id => doc.GetElement(id) == null).Select(RevitCompat.GetIdValue).ToList();
+            if (missingIds.Count > 0)
+                return RevitModellingHelpers.BuildMissingElementsError(missingIds, "elementIds");
 
             // Copy / mirror(copy=true) / array do not edit originals; move / rotate / mirror(copy=false) do.
             bool copyFlag = args?["copy"]?.Value<bool?>() ?? true;
@@ -225,15 +224,16 @@ namespace ZG.Mcp.Revit.Tools
                 return batchErr;
 
             bool dryRun = args?["dry_run"]?.Value<bool?>() ?? false;
+            bool allowPartial = args?["allowPartial"]?.Value<bool?>() ?? false;
 
             // Collect all target ElementIds (including ElementType ids when type:true) for worksharing check.
             var targetIds = new List<ElementId>();
             foreach (JToken tok in updatesArr)
             {
                 if (!(tok is JObject item)) continue;
-                long? idVal = item["id"]?.Value<long?>();
-                if (!idVal.HasValue) continue;
-                ElementId eid = RevitCompat.CreateElementId(idVal.Value);
+                if (!ElementIdParser.TryParseSingle(item["id"], "updates[].id", RevitCompat.Supports64BitIds, out long idVal, out _))
+                    continue;
+                ElementId eid = RevitCompat.CreateElementId(idVal);
                 Element el = doc.GetElement(eid);
                 if (el == null) continue;
 
@@ -259,21 +259,26 @@ namespace ZG.Mcp.Revit.Tools
                         continue;
                     }
 
-                    long? idVal = item["id"]?.Value<long?>();
                     string paramName = item["name"]?.Value<string>()?.Trim();
                     JToken valTok = item["value"];
                     bool onType = item["type"]?.Value<bool?>() ?? false;
 
-                    if (!idVal.HasValue || string.IsNullOrEmpty(paramName) || valTok == null)
+                    if (!ElementIdParser.TryParseSingle(item["id"], $"updates[{i}].id", RevitCompat.Supports64BitIds, out long idVal, out ToolResult itemIdErr))
                     {
-                        errors.Add(PerItemError(idVal ?? 0, paramName, "INVALID_PARAMS", "Requires id, name, and value."));
+                        errors.Add(PerItemError(0, paramName, itemIdErr.Code, itemIdErr.Message));
                         continue;
                     }
 
-                    Element el = doc.GetElement(RevitCompat.CreateElementId(idVal.Value));
+                    if (string.IsNullOrEmpty(paramName) || valTok == null)
+                    {
+                        errors.Add(PerItemError(idVal, paramName, "INVALID_PARAMS", "Requires id, name, and value."));
+                        continue;
+                    }
+
+                    Element el = doc.GetElement(RevitCompat.CreateElementId(idVal));
                     if (el == null)
                     {
-                        errors.Add(PerItemError(idVal.Value, paramName, "NOT_FOUND", $"Element {idVal.Value} not found."));
+                        errors.Add(PerItemError(idVal, paramName, "NOT_FOUND", $"Element {idVal} not found."));
                         continue;
                     }
 
@@ -284,7 +289,7 @@ namespace ZG.Mcp.Revit.Tools
                         target = RevitCompat.IsValidId(tid) ? doc.GetElement(tid) : null;
                         if (target == null)
                         {
-                            errors.Add(PerItemError(idVal.Value, paramName, "TYPE_NOT_FOUND", $"Element {idVal.Value} has no ElementType."));
+                            errors.Add(PerItemError(idVal, paramName, "TYPE_NOT_FOUND", $"Element {idVal} has no ElementType."));
                             continue;
                         }
                     }
@@ -292,53 +297,32 @@ namespace ZG.Mcp.Revit.Tools
                     Parameter p = FindParameter(target, paramName);
                     if (p == null)
                     {
-                        errors.Add(PerItemError(idVal.Value, paramName, "PARAMETER_NOT_FOUND", $"Parameter '{paramName}' not found on {(onType ? "type of " : "")}element {idVal.Value}."));
+                        errors.Add(PerItemError(idVal, paramName, "PARAMETER_NOT_FOUND", $"Parameter '{paramName}' not found on {(onType ? "type of " : "")}element {idVal}."));
                         continue;
                     }
 
                     if (p.IsReadOnly)
                     {
-                        errors.Add(PerItemError(idVal.Value, paramName, "READ_ONLY", $"Parameter '{paramName}' is read-only."));
+                        errors.Add(PerItemError(idVal, paramName, "READ_ONLY", $"Parameter '{paramName}' is read-only."));
                         continue;
                     }
 
                     if (!TrySetParameterValue(p, valTok, out string setErr))
                     {
-                        errors.Add(PerItemError(idVal.Value, paramName, "INVALID_VALUE", setErr));
+                        errors.Add(PerItemError(idVal, paramName, "INVALID_VALUE", setErr));
                         continue;
                     }
 
                     succeeded.Add(new JObject
                     {
-                        ["id"] = idVal.Value,
+                        ["id"] = idVal,
                         ["name"] = p.Definition.Name,
                         ["type"] = onType,
                         ["value"] = p.AsValueString() ?? valTok.ToString()
                     });
                 }
 
-                if (succeeded.Count == 0 && errors.Count > 0)
-                {
-                    string firstMsg = errors[0]["message"]?.Value<string>() ?? "All parameter updates failed.";
-                    return ToolResult.Error(
-                        errors[0]["code"]?.Value<string>() ?? "SET_PARAMETER_FAILED",
-                        $"0/{updatesArr.Count} parameter updates succeeded. First error: {firstMsg}",
-                        "Inspect parameter names, storage types, and readOnly flags with get_element.");
-                }
-
-                if (errors.Count > 0)
-                    warnings.Add($"{errors.Count} parameter update(s) failed (see data.errors).");
-
-                return ToolResult.Ok(
-                    $"Updated {succeeded.Count}/{updatesArr.Count} parameter(s)" + (errors.Count > 0 ? $" ({errors.Count} error(s))." : "."),
-                    new JObject
-                    {
-                        ["updatedCount"] = succeeded.Count,
-                        ["errorCount"] = errors.Count,
-                        ["updated"] = succeeded,
-                        ["errors"] = errors
-                    },
-                    warnings);
+                return ParameterBatchHelper.BuildResult(updatesArr.Count, succeeded, errors, allowPartial, warnings);
             });
         }
 
@@ -350,12 +334,17 @@ namespace ZG.Mcp.Revit.Tools
             Document doc = Z0Tools.ResolveDocument(uiApp, args?["document"]?.Value<string>(), out ToolResult docErr);
             if (doc == null) return docErr;
 
-            List<ElementId> ids = RevitModellingHelpers.ParseElementIds(args?["elementIds"]);
+            if (!RevitModellingHelpers.TryParseElementIds(args?["elementIds"], "elementIds", out List<ElementId> ids, out _, out ToolResult idErr))
+                return idErr;
             if (ids.Count == 0)
                 return ToolResult.Error("INVALID_PARAMS", "Provide a non-empty 'elementIds' array.", "Pass element ids to change type on.");
 
             if (!RevitModellingHelpers.CheckBatchLimit(ids.Count, "elements", out ToolResult batchErr))
                 return batchErr;
+
+            var missingIds = ids.Where(id => doc.GetElement(id) == null).Select(RevitCompat.GetIdValue).ToList();
+            if (missingIds.Count > 0)
+                return RevitModellingHelpers.BuildMissingElementsError(missingIds, "elementIds");
 
             long? typeIdArg = args?["typeId"]?.Value<long?>();
             string typeNameArg = args?["type"]?.Value<string>()?.Trim();
@@ -520,7 +509,8 @@ namespace ZG.Mcp.Revit.Tools
             Document doc = Z0Tools.ResolveDocument(uiApp, args?["document"]?.Value<string>(), out ToolResult docErr);
             if (doc == null) return docErr;
 
-            List<ElementId> ids = RevitModellingHelpers.ParseElementIds(args?["elementIds"]);
+            if (!RevitModellingHelpers.TryParseElementIds(args?["elementIds"], "elementIds", out List<ElementId> ids, out _, out ToolResult idErr))
+                return idErr;
             if (ids.Count == 0)
                 return ToolResult.Error("INVALID_PARAMS", "Provide a non-empty 'elementIds' array.", "Pass element ids to delete.");
 
@@ -530,13 +520,11 @@ namespace ZG.Mcp.Revit.Tools
             // Default dry_run is TRUE for destructive delete!
             bool dryRun = args?["dry_run"]?.Value<bool?>() ?? true;
 
-            var requestedSet = new HashSet<long>();
-            foreach (ElementId id in ids)
-            {
-                if (doc.GetElement(id) == null)
-                    return ToolResult.Error("NOT_FOUND", $"Element {RevitCompat.GetIdValue(id)} not found.", "Verify elementIds with find_elements.");
-                requestedSet.Add(RevitCompat.GetIdValue(id));
-            }
+            var missingIds = ids.Where(id => doc.GetElement(id) == null).Select(RevitCompat.GetIdValue).ToList();
+            if (missingIds.Count > 0)
+                return RevitModellingHelpers.BuildMissingElementsError(missingIds, "elementIds");
+
+            var requestedSet = new HashSet<long>(ids.Select(RevitCompat.GetIdValue));
 
             if (!RevitModellingHelpers.CheckWorksharingEditable(doc, ids, out ToolResult wsErr))
                 return wsErr;
@@ -616,24 +604,40 @@ namespace ZG.Mcp.Revit.Tools
                 switch (p.StorageType)
                 {
                     case StorageType.String:
-                        p.Set(valTok.Type == JTokenType.String ? valTok.Value<string>() : valTok.ToString());
+                        if (!p.Set(valTok.Type == JTokenType.String ? valTok.Value<string>() : valTok.ToString()))
+                        {
+                            error = $"Revit refused to set string parameter '{p.Definition.Name}'.";
+                            return false;
+                        }
                         return true;
 
                     case StorageType.Integer:
                         if (valTok.Type == JTokenType.Boolean)
                         {
-                            p.Set(valTok.Value<bool>() ? 1 : 0);
+                            if (!p.Set(valTok.Value<bool>() ? 1 : 0))
+                            {
+                                error = $"Revit refused to set boolean/integer parameter '{p.Definition.Name}'.";
+                                return false;
+                            }
                             return true;
                         }
                         string sInt = valTok.ToString().Trim();
                         if (bool.TryParse(sInt, out bool bVal))
                         {
-                            p.Set(bVal ? 1 : 0);
+                            if (!p.Set(bVal ? 1 : 0))
+                            {
+                                error = $"Revit refused to set boolean/integer parameter '{p.Definition.Name}'.";
+                                return false;
+                            }
                             return true;
                         }
                         if (int.TryParse(sInt, NumberStyles.Integer, CultureInfo.InvariantCulture, out int iVal))
                         {
-                            p.Set(iVal);
+                            if (!p.Set(iVal))
+                            {
+                                error = $"Revit refused to set integer parameter '{p.Definition.Name}' to {iVal}.";
+                                return false;
+                            }
                             return true;
                         }
                         error = $"Cannot convert '{sInt}' to integer/boolean for '{p.Definition.Name}'.";
@@ -654,14 +658,22 @@ namespace ZG.Mcp.Revit.Tools
                         ForgeTypeId dataType = p.Definition.GetDataType();
                         ParameterValueSpec spec = RevitModellingHelpers.MapForgeSpec(dataType);
                         double internalVal = ModellingMath.ConvertParameterDisplayToInternal(displayNum, spec);
-                        p.Set(internalVal);
+                        if (!p.Set(internalVal))
+                        {
+                            error = $"Revit refused to set numeric parameter '{p.Definition.Name}' to {displayNum}.";
+                            return false;
+                        }
                         return true;
 
                     case StorageType.ElementId:
                         string sId = valTok.ToString().Trim();
                         if (long.TryParse(sId, NumberStyles.Integer, CultureInfo.InvariantCulture, out long eidVal))
                         {
-                            p.Set(RevitCompat.CreateElementId(eidVal));
+                            if (!p.Set(RevitCompat.CreateElementId(eidVal)))
+                            {
+                                error = $"Revit refused to set ElementId parameter '{p.Definition.Name}' to {eidVal}.";
+                                return false;
+                            }
                             return true;
                         }
                         error = $"Cannot convert '{sId}' to ElementId integer for '{p.Definition.Name}'.";

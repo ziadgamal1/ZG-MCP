@@ -193,14 +193,16 @@ namespace ZG.Mcp.Revit.Tools
                 if (!mergedWarnings.Contains(w)) mergedWarnings.Add(w);
             }
 
+            JObject dataObj = result.Data as JObject ?? (result.Data == null ? new JObject() : new JObject { ["result"] = result.Data });
+            dataObj["document"] = doc.Title;
+
             if (dryRun)
             {
-                JObject dataObj = result.Data as JObject ?? new JObject { ["result"] = result.Data };
                 dataObj["dryRun"] = true;
                 return ToolResult.Ok("[DRY RUN] " + result.Summary, dataObj, mergedWarnings);
             }
 
-            return ToolResult.Ok(result.Summary, result.Data, mergedWarnings);
+            return ToolResult.Ok(result.Summary, dataObj, mergedWarnings);
         }
     }
 }
