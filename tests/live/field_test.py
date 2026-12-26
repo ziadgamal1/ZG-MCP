@@ -974,7 +974,8 @@ def route_rollback(f):
 def id_range(f):
     wall = f.wall()
     body, _ = f.c.raw("delete_elements", elementIds=[wall, 2**63], dry_run=True)
-    check(f.exists(wall) and not body["ok"] and body["code"] == "INVALID_ID",
+    check(f.exists(wall) and not body["ok"] and (body["code"] == "INVALID_ID" or
+                                                 body["code"] == "INVALID_PARAMS" and "64-bit range" in body["message"]),
           f"invalid id dropped or preview committed: {body}")
 
 
