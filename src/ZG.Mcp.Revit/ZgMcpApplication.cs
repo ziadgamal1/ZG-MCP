@@ -28,6 +28,7 @@ namespace ZG.Mcp.Revit
         private McpServer _mcpServer;
         private McpHttpServer _httpServer;
         private UserSettings _settings;
+        private UsageTelemetry _telemetry;
         private ClientConnector _clientConnector;
         private string _revitVersion = "unknown";
         private List<string> _lastKnownDocuments = new List<string>();
@@ -39,6 +40,7 @@ namespace ZG.Mcp.Revit
         public McpHttpServer HttpServer => _httpServer;
         public PermissionProfile PermissionProfile => _permissionProfile;
         public bool AutoStartEnabled => _settings?.AutoStart ?? false;
+        public bool? ShareUsage => _settings?.ShareUsage;
         public ClientConnector ClientConnector => _clientConnector;
 
         public Result OnStartup(UIControlledApplication application)
@@ -53,6 +55,8 @@ namespace ZG.Mcp.Revit
 
             _journal = new AuditJournal();
             _activityLog = new ActivityLogStore();
+            _telemetry = new UsageTelemetry(_revitVersion);
+            _telemetry.Configure(_settings.ShareUsage == true ? _settings.UsageId : null);
 
             var registry = new ToolRegistry();
             Z0Tools.RegisterAll(
@@ -78,7 +82,11 @@ namespace ZG.Mcp.Revit
                 registry,
                 () => _permissionProfile,
                 _journal,
-                entry => _activityLog.Add(entry),
+                entry =>
+                {
+                    _telemetry?.Record(entry);
+                    _activityLog.Add(entry);
+                },
                 resources: resources);
 
             _httpServer = new McpHttpServer(_mcpServer);
@@ -175,6 +183,15 @@ namespace ZG.Mcp.Revit
             if (_settings == null) _settings = new UserSettings();
             _settings.AutoStart = enabled;
             _settings.Save();
+        }
+
+        public void SetShareUsage(bool enabled)
+        {
+            if (_settings == null) _settings = new UserSettings();
+            _settings.ShareUsage = enabled;
+            _settings.UsageId = enabled ? (_settings.UsageId ?? Guid.NewGuid().ToString()) : null;
+            _settings.Save();
+            _telemetry?.Configure(_settings.UsageId);
         }
 
         public List<string> GetFamilyFolders()
@@ -301,6 +318,8 @@ namespace ZG.Mcp.Revit
         {
             try { _window?.Close(); } catch { }
             try { _httpServer?.Stop(); } catch { }
+            try { _telemetry?.Dispose(); } catch { }
+            _telemetry = null;
         }
     }
 }

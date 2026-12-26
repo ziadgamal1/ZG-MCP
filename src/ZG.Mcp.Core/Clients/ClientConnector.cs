@@ -464,13 +464,21 @@ namespace ZG.Mcp.Core.Clients
             string tempPath = targetPath + ".zgtmp." + Guid.NewGuid().ToString("N");
             File.WriteAllText(tempPath, content, Utf8NoBom);
 
-            if (File.Exists(targetPath))
+            // Antivirus or the app itself can hold the file open for a moment, so retry briefly.
+            for (int attempt = 1; ; attempt++)
             {
-                File.Replace(tempPath, targetPath, destinationBackupFileName: null);
-            }
-            else
-            {
-                File.Move(tempPath, targetPath);
+                try
+                {
+                    if (File.Exists(targetPath))
+                        File.Replace(tempPath, targetPath, destinationBackupFileName: null);
+                    else
+                        File.Move(tempPath, targetPath);
+                    return;
+                }
+                catch (Exception ex) when (attempt < 6 && (ex is IOException || ex is UnauthorizedAccessException))
+                {
+                    System.Threading.Thread.Sleep(40 * attempt);
+                }
             }
         }
 

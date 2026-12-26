@@ -11,6 +11,15 @@ ZG MCP **never** pretends to talk to Revit when Revit is closed.
 - Closing the **ZG MCP** control window does **not** stop the server; reopen it anytime from **Add-Ins ▸ ZG MCP**.
 - For stdio MCP clients, `zg-mcp.exe` is a thin proxy. If no live Revit session is running and answering `/health`, `zg-mcp.exe` writes a clear message to `stderr` and **exits with code 2 before completing `initialize`** (no fake tools, no cached state). If Revit closes mid-session, `zg-mcp.exe` exits with code 3.
 
+## Privacy: optional usage statistics
+
+Off by default. The ZG MCP window asks once, and nothing is sent unless you choose **Yes, share**. Change it anytime with the checkbox in the same window.
+
+- **Sent per tool call:** tool name, outcome (ok / refused / timeout / fault), error code, duration, AI app name from a fixed list, ZG MCP version, Revit year, time, and a random installation id.
+- **Never sent:** model or file names, paths, element data, parameter values, prompts, tool arguments or error message text.
+- **Where:** PostHog Cloud EU (Germany). As with any web request, the server sees your IP address while receiving it; ZG MCP asks PostHog to store `0.0.0.0` instead and to skip location lookup.
+- **Stopping** drops unsent events and deletes the random id. The code is `src/ZG.Mcp.Core/UsageTelemetry.cs`.
+
 ## Architecture
 
 - **`src/ZG.Mcp.Core`** (`netstandard2.0`, pure C#, no Revit): JSON-RPC 2.0 + MCP protocol (`2025-06-18` and `2025-03-26`), tool registry with JSON Schemas, uniform result/error shapes, permission profiles (`ReadOnly` / `Document` / `Model` / `Full`), Revit feet ↔ mm unit helpers, pagination + 16 KB response cap, JSONL audit journal.
@@ -103,10 +112,10 @@ ZG MCP **never** pretends to talk to Revit when Revit is closed.
 Build or download `ZG-MCP-Setup-<version>.exe` (built into `deploy/installer/output/`):
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\deploy\build-installer.ps1 -Version 1.3.0
+powershell -NoProfile -ExecutionPolicy Bypass -File .\deploy\build-installer.ps1 -Version 1.4.0
 ```
 
-Run `ZG-MCP-Setup-1.3.0.exe` (with Revit closed):
+Run `ZG-MCP-Setup-1.4.0.exe` (with Revit closed):
 - Displays the MIT license.
 - Pre-ticks every Revit year (2022–2027) detected in `%APPDATA%\Autodesk\Revit\Addins\<year>`.
 - Optional final page pre-ticks detected AI apps (Claude Desktop, Claude Code, Antigravity, Gemini CLI, Cursor, Windsurf, VS Code, OpenAI Codex, Hermes) to connect `zg-revit` automatically with backups.

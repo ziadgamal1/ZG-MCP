@@ -12,6 +12,14 @@ namespace ZG.Mcp.Revit.Settings
         [JsonProperty("autoStart")]
         public bool AutoStart { get; set; }
 
+        /// <summary>Null until the user answers the usage statistics question.</summary>
+        [JsonProperty("shareUsage")]
+        public bool? ShareUsage { get; set; }
+
+        /// <summary>Random id, created only when the user agrees and deleted when they stop.</summary>
+        [JsonProperty("usageId", NullValueHandling = NullValueHandling.Ignore)]
+        public string UsageId { get; set; }
+
         [JsonProperty("familyFolders")]
         public List<string> FamilyFolders { get; set; } = new List<string>();
 

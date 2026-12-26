@@ -1,6 +1,6 @@
 <Project>
   <PropertyGroup>
-    <ZgMcpVersion>1.3.0</ZgMcpVersion>
+    <ZgMcpVersion>1.4.0</ZgMcpVersion>
     <Version>$(ZgMcpVersion)</Version>
     <AssemblyVersion>$(ZgMcpVersion).0</AssemblyVersion>
     <FileVersion>$(ZgMcpVersion).0</FileVersion>

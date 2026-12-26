@@ -54,6 +54,8 @@ namespace ZG.Mcp.Revit.UI
         private readonly TextBlock _statusText;
         private readonly Button _startStopButton;
         private readonly CheckBox _autoStartCheckBox;
+        private readonly CheckBox _shareUsageCheckBox;
+        private readonly Border _shareUsageQuestion;
         private readonly ComboBox _permissionCombo;
         private readonly TextBlock _permissionExplanation;
         private readonly StackPanel _appsListPanel;
@@ -133,6 +135,38 @@ namespace ZG.Mcp.Revit.UI
             _autoStartCheckBox.Checked += OnAutoStartChanged;
             _autoStartCheckBox.Unchecked += OnAutoStartChanged;
             serverPanel.Children.Add(_autoStartCheckBox);
+
+            const string usageDetails =
+                "Sent: tool name, success or error code, duration, AI app name, ZG MCP and Revit version, and a random id.\n" +
+                "Never sent: model or file names, paths, element data, parameter values, prompts or error messages.";
+
+            _shareUsageCheckBox = new CheckBox
+            {
+                Content = "Share anonymous usage statistics (hover to see what is sent)",
+                ToolTip = usageDetails,
+                Margin = new Thickness(0, 6, 0, 0),
+                Foreground = new SolidColorBrush(Color.FromRgb(51, 65, 85)),
+                FontSize = 12
+            };
+            _shareUsageCheckBox.Checked += OnShareUsageChanged;
+            _shareUsageCheckBox.Unchecked += OnShareUsageChanged;
+            serverPanel.Children.Add(_shareUsageCheckBox);
+
+            // Asked once; nothing is sent until the user agrees.
+            var question = new StackPanel();
+            question.Children.Add(new TextBlock
+            {
+                Text = "May ZG MCP send anonymous usage statistics, so broken tools get fixed first?\n" + usageDetails,
+                TextWrapping = TextWrapping.Wrap,
+                FontSize = 12,
+                Margin = new Thickness(0, 0, 0, 8)
+            });
+            var answers = new WrapPanel();
+            answers.Children.Add(CreateActionButton("Yes, share", (_, __) => AnswerShareUsage(true)));
+            answers.Children.Add(CreateActionButton("No thanks", (_, __) => AnswerShareUsage(false)));
+            question.Children.Add(answers);
+            _shareUsageQuestion = CreateCard("Help improve ZG MCP", question);
+            topStack.Children.Add(_shareUsageQuestion);
 
             topStack.Children.Add(CreateCard("Server", serverPanel));
 
@@ -443,6 +477,8 @@ namespace ZG.Mcp.Revit.UI
 
                 _startStopButton.Content = running ? "Stop" : "Start";
                 _autoStartCheckBox.IsChecked = _app.AutoStartEnabled;
+                _shareUsageCheckBox.IsChecked = _app.ShareUsage == true;
+                _shareUsageQuestion.Visibility = _app.ShareUsage.HasValue ? Visibility.Collapsed : Visibility.Visible;
 
                 PermissionProfile profile = _app.PermissionProfile;
                 foreach (ComboBoxItem item in _permissionCombo.Items)
@@ -713,6 +749,18 @@ namespace ZG.Mcp.Revit.UI
         {
             if (_updatingUi) return;
             _app.SetAutoStart(_autoStartCheckBox.IsChecked == true);
+        }
+
+        private void OnShareUsageChanged(object sender, RoutedEventArgs e)
+        {
+            if (_updatingUi) return;
+            AnswerShareUsage(_shareUsageCheckBox.IsChecked == true);
+        }
+
+        private void AnswerShareUsage(bool share)
+        {
+            _app.SetShareUsage(share);
+            RefreshState();
         }
 
         private void OnPermissionSelectionChanged(object sender, SelectionChangedEventArgs e)
