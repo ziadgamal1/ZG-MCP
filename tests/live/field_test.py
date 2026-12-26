@@ -485,13 +485,14 @@ def route(f, duct=False, override=False, offset=0, imperial=False, invalid=False
     stubs = [f.make(creation, pointsMm=pts, size=size) for pts in ([f.point(), a], [b, f.point(10000, offset)])]
     left, right = [d["segmentIds"][0] for d in stubs]
     source, target = f.get(left), f.get(right)
+    before = f.nearby()  # Revit adds a Center Line element to each pipe.
     args = dict(fromId=left, toId=right, fromConnector=connector(source, a),
                 toConnector=connector(target, b))
     if override:
         body, _ = f.c.raw("route_between", **args, **{key: f.name})
         if body["ok"]:
             f.track(body["data"])
-        check(not body["ok"] and body["code"] == "TYPE_NOT_FOUND" and f.nearby() == {left, right},
+        check(not body["ok"] and body["code"] == "TYPE_NOT_FOUND" and f.nearby() == before,
               f"unknown {key} ignored or partially committed: {body}")
         args[key] = stubs[0][key]
     if imperial:
@@ -499,7 +500,7 @@ def route(f, duct=False, override=False, offset=0, imperial=False, invalid=False
     if invalid:
         args["size"] = "invalid-size"
         body, _ = f.c.raw("route_between", dry_run=True, **args)
-        check(f.nearby() == {left, right}, "route preview created elements")
+        check(f.nearby() == before, "route preview created elements")
         check(not body["ok"] and "size" in str(body).lower(), "preview accepted invalid size")
         return
     body, _ = f.c.raw("route_between", **args)
@@ -810,6 +811,7 @@ def route_rollback(f):
     left, = pipe(f, a, f.point(2000))
     right, = pipe(f, f.point(6000), b)
     originals = [f.get(left), f.get(right)]
+    before = f.nearby()
     args = dict(fromId=left, toId=right, fromConnector=connector(originals[0], a),
                 toConnector=connector(originals[1], b))
     body, _ = f.c.raw("route_between", **args)
@@ -818,7 +820,7 @@ def route_rollback(f):
         return
     after = [f.get(left), f.get(right)]
     check(body["code"] in ("REVIT_FAILURE", "INVALID_GEOMETRY", "NO_CLEAR_ROUTE", "NO_FITTING")
-          and f.nearby() == {left, right} and
+          and f.nearby() == before and
           all(x["location"] == y["location"] and not neighbors(y) for x, y in zip(originals, after)),
           f"overlapping endpoint route committed or changed stubs: {body}")
 
