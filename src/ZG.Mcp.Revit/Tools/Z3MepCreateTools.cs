@@ -269,8 +269,8 @@ namespace ZG.Mcp.Revit.Tools
                     XYZ p1 = RevitModellingHelpers.ToXyzFeet(leg.End);
 
                     MEPCurve curve = createSegment(p0, p1);
-                    if (size != null)
-                        MepHelpers.ApplyCurveSize(curve, size);
+                    if (size != null && !MepHelpers.TryApplyCurveSize(curve, size, out ToolResult sizeFailErr))
+                        return sizeFailErr;
 
                     segments.Add(curve);
                     segmentIds.Add(RevitCompat.GetIdValue(curve.Id));

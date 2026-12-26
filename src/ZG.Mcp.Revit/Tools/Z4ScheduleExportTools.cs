@@ -388,10 +388,12 @@ namespace ZG.Mcp.Revit.Tools
                         if (item.View != null)
                             opts.FilterViewId = item.View.Id;
 
-                        RevitTransactionHelper.RunRolledBack(doc, "ZG: IFC export", _ =>
+                        ToolResult rollbackErr = RevitTransactionHelper.RunRolledBack(doc, "ZG: IFC export", _ =>
                         {
                             doc.Export(folder, item.BaseFileName + ".ifc", opts);
                         });
+                        if (rollbackErr != null)
+                            return rollbackErr;
                     }
                     else if (format == "nwc")
                     {

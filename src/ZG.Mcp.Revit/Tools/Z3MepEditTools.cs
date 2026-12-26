@@ -446,8 +446,8 @@ namespace ZG.Mcp.Revit.Tools
                     else
                         branchCurve = Duct.Create(doc, branchSysTypeId, branchDuctType.Id, branchLevel.Id, footPtFt, branchEndFt);
 
-                    if (effectiveBranchSize != null && !MepHelpers.TryApplyCurveSize(branchCurve, effectiveBranchSize, out string szErr))
-                        return ToolResult.Error("INVALID_PARAMS", szErr, "Nothing was changed in the model. Check branch size against the type profile.");
+                    if (effectiveBranchSize != null && !MepHelpers.TryApplyCurveSize(branchCurve, effectiveBranchSize, out ToolResult szErr))
+                        return szErr;
 
                     createdBranch = true;
                 }
@@ -464,7 +464,7 @@ namespace ZG.Mcp.Revit.Tools
                         : MepHelpers.FindClosestConnector(branchCurve, footPtFt, openOnly: true);
 
                     if (branchConn == null)
-                        return ToolResult.Error("NO_OPEN_CONNECTOR", "Could not locate open branch connector for takeoff tap.", "Nothing was changed in the model.");
+                        return ToolResult.Error("NO_OPEN_CONNECTOR", "Could not locate open branch connector for takeoff tap.", "Verify branch geometry and open connectors.");
 
                     try
                     {
@@ -472,11 +472,11 @@ namespace ZG.Mcp.Revit.Tools
                     }
                     catch (Exception ex)
                     {
-                        return ToolResult.Error("NO_FITTING", $"Failed to create duct takeoff tap: {ex.Message}", "Nothing was changed in the model. Verify a Tap/Takeoff family is configured in the duct type's Routing Preferences.");
+                        return ToolResult.Error("NO_FITTING", $"Failed to create duct takeoff tap: {ex.Message}", "Verify a Tap/Takeoff family is configured in the duct type's Routing Preferences.");
                     }
 
                     if (fitting == null)
-                        return ToolResult.Error("NO_FITTING", "Revit returned null from NewTakeoffFitting.", "Nothing was changed in the model. Check tap routing preferences.");
+                        return ToolResult.Error("NO_FITTING", "Revit returned null from NewTakeoffFitting.", "Check tap routing preferences.");
 
                     long tapId = RevitCompat.GetIdValue(fitting.Id);
                     createdIds.Add(tapId);
@@ -506,11 +506,11 @@ namespace ZG.Mcp.Revit.Tools
                     }
                     catch (Exception ex)
                     {
-                        return ToolResult.Error("SPLIT_FAILED", $"Failed to split header {headerIdVal.Value} at foot point: {ex.Message}", "Nothing was changed in the model. Ensure the foot point lies cleanly along the header.");
+                        return ToolResult.Error("SPLIT_FAILED", $"Failed to split header {headerIdVal.Value} at foot point: {ex.Message}", "Ensure the foot point lies cleanly along the header.");
                     }
 
                     if (!RevitCompat.IsValidId(secondHeaderId) || !(doc.GetElement(secondHeaderId) is MEPCurve header2))
-                        return ToolResult.Error("SPLIT_FAILED", "Revit did not return a second header segment after BreakCurve.", "Nothing was changed in the model.");
+                        return ToolResult.Error("SPLIT_FAILED", "Revit did not return a second header segment after BreakCurve.", "Ensure the foot point lies cleanly along the header.");
 
                     doc.Regenerate();
 
@@ -521,7 +521,7 @@ namespace ZG.Mcp.Revit.Tools
                         : MepHelpers.FindClosestConnector(branchCurve, footPtFt, openOnly: true);
 
                     if (cMain1 == null || cMain2 == null || cBranch == null)
-                        return ToolResult.Error("NO_OPEN_CONNECTOR", "Could not locate all three open connectors at the tee junction.", "Nothing was changed in the model.");
+                        return ToolResult.Error("NO_OPEN_CONNECTOR", "Could not locate all three open connectors at the tee junction.", "Verify open connectors at the tee junction.");
 
                     try
                     {
@@ -529,11 +529,11 @@ namespace ZG.Mcp.Revit.Tools
                     }
                     catch (Exception ex)
                     {
-                        return ToolResult.Error("NO_FITTING", $"Failed to create tee fitting: {ex.Message}", "Nothing was changed in the model. Check Tee routing preferences for the header type and size.");
+                        return ToolResult.Error("NO_FITTING", $"Failed to create tee fitting: {ex.Message}", "Check Tee routing preferences for the header type and size.");
                     }
 
                     if (fitting == null)
-                        return ToolResult.Error("NO_FITTING", "Revit returned null from NewTeeFitting.", "Nothing was changed in the model. Check Tee routing preferences.");
+                        return ToolResult.Error("NO_FITTING", "Revit returned null from NewTeeFitting.", "Check Tee routing preferences.");
 
                     long teeIdVal = RevitCompat.GetIdValue(fitting.Id);
                     long header2IdVal = RevitCompat.GetIdValue(secondHeaderId);
@@ -641,11 +641,11 @@ namespace ZG.Mcp.Revit.Tools
                 }
                 catch (Exception ex)
                 {
-                    return ToolResult.Error("CIRCUIT_FAILED", $"Revit could not create {canonicalSys} circuit: {ex.Message}", "Nothing was changed in the model. Check connector system types, voltages, and existing circuits.");
+                    return ToolResult.Error("CIRCUIT_FAILED", $"Revit could not create {canonicalSys} circuit: {ex.Message}", "Check connector system types, voltages, and existing circuits.");
                 }
 
                 if (circuit == null)
-                    return ToolResult.Error("CIRCUIT_FAILED", "Revit returned null from ElectricalSystem.Create.", "Nothing was changed in the model.");
+                    return ToolResult.Error("CIRCUIT_FAILED", "Revit returned null from ElectricalSystem.Create.", "Check connector system types, voltages, and existing circuits.");
 
                 if (panel != null)
                 {
@@ -655,7 +655,7 @@ namespace ZG.Mcp.Revit.Tools
                     }
                     catch (Exception ex)
                     {
-                        return ToolResult.Error("PANEL_ASSIGN_FAILED", $"Created circuit could not be assigned to panel '{panel.Name}' (id {panelIdVal.Value}): {ex.Message}", "Nothing was changed in the model. Verify the panel's Distribution System and voltage match the circuit.");
+                        return ToolResult.Error("PANEL_ASSIGN_FAILED", $"Created circuit could not be assigned to panel '{panel.Name}' (id {panelIdVal.Value}): {ex.Message}", "Verify the panel's Distribution System and voltage match the circuit.");
                     }
                 }
 
@@ -1019,6 +1019,7 @@ namespace ZG.Mcp.Revit.Tools
                 return RevitModellingHelpers.BuildMissingElementsError(missingSeeds, "elementIds");
 
             bool wholeRun = args?["wholeRun"]?.Value<bool?>() ?? false;
+            bool allowPartial = args?["allowPartial"]?.Value<bool?>() ?? false;
             bool dryRun = args?["dry_run"]?.Value<bool?>() ?? false;
 
             if (!MepHelpers.TryResolveSizeArgs(args, allowRect: true, requireSize: false, out MepSizeSpec size, out ToolResult sizeErr))
@@ -1036,11 +1037,11 @@ namespace ZG.Mcp.Revit.Tools
             if (wholeRun)
             {
                 Element startEl = doc.GetElement(seedIds[0]);
-                List<Element> walked = MepHelpers.WalkConnectedElements(doc, startEl, 500, out _, out _);
-                foreach (Element e in walked)
-                {
-                    if (e is MEPCurve mc) curves.Add(mc);
-                }
+                if (!(startEl is MEPCurve startCurve))
+                    return ToolResult.Error("INVALID_ELEMENT", $"Element {RevitCompat.GetIdValue(seedIds[0])} is not a pipe, duct, cable tray, or conduit.", "Pass an MEPCurve element id for wholeRun.");
+
+                // Walk only same-kind curves across fittings and accessories; stop at equipment or any other owner.
+                curves.AddRange(MepHelpers.WalkMepCurveRun(doc, startCurve, 500));
             }
             else
             {
@@ -1106,9 +1107,16 @@ namespace ZG.Mcp.Revit.Tools
                 {
                     foreach (MEPCurve c in curves)
                     {
-                        if (MepHelpers.TryApplyCurveSize(c, size, out string sizeFail))
+                        if (MepHelpers.TryApplyCurveSize(c, size, out string sizeFail, out bool rbUnconfirmed, out string rbStatus))
                         {
                             sizedCount++;
+                        }
+                        else if (rbUnconfirmed)
+                        {
+                            return RevitFailureHelper.BuildRollbackPendingResult(
+                                $"resize {c.GetType().Name} {RevitCompat.GetIdValue(c.Id)}",
+                                rbStatus,
+                                sizeFail);
                         }
                         else
                         {
@@ -1145,39 +1153,15 @@ namespace ZG.Mcp.Revit.Tools
                     }
                 }
 
-                if (sizeErrors.Count > 0)
-                    warnings.Add($"{sizeErrors.Count} segment(s) could not be resized (see data.sizeErrors).");
-                if (slopeErrors.Count > 0)
-                    warnings.Add($"{slopeErrors.Count} pipe(s) could not be sloped (see data.slopeErrors).");
-
-                if (sizedCount == 0 && slopedCount == 0 && (sizeErrors.Count > 0 || slopeErrors.Count > 0))
-                {
-                    string firstReason = (sizeErrors.Count > 0 ? sizeErrors[0]["reason"] : slopeErrors[0]["reason"])?.Value<string>()
-                        ?? "Revit rejected all requested size/slope updates.";
-                    return ToolResult.Error(
-                        "SIZE_SLOPE_FAILED",
-                        $"0/{curves.Count} MEP segment(s) updated. First error: {firstReason}",
-                        "Nothing was changed in the model. Check segment profile/read-only state and retry.",
-                        new JObject
-                        {
-                            ["sizedCount"] = 0,
-                            ["slopedCount"] = 0,
-                            ["sizeErrors"] = sizeErrors,
-                            ["slopeErrors"] = slopeErrors
-                        });
-                }
-
-                return ToolResult.Ok(
-                    $"Updated {curves.Count} MEP segment(s) (sized: {sizedCount}, sloped: {slopedCount}).",
-                    new JObject
-                    {
-                        ["ids"] = new JArray(curves.Select(c => RevitCompat.GetIdValue(c.Id))),
-                        ["sizedCount"] = sizedCount,
-                        ["slopedCount"] = slopedCount,
-                        ["slopePermille"] = hasSlope ? (JToken)slopePermille : JValue.CreateNull(),
-                        ["sizeErrors"] = sizeErrors,
-                        ["slopeErrors"] = slopeErrors
-                    },
+                return SizeSlopeBatchHelper.BuildResult(
+                    curves.Count,
+                    new JArray(curves.Select(c => RevitCompat.GetIdValue(c.Id))),
+                    sizedCount,
+                    slopedCount,
+                    hasSlope ? (double?)slopePermille : null,
+                    sizeErrors,
+                    slopeErrors,
+                    allowPartial,
                     warnings);
             });
         }

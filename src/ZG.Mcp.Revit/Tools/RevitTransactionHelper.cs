@@ -117,17 +117,36 @@ namespace ZG.Mcp.Revit.Tools
             public ITransactionGroupHandle CreateTransactionGroup(string groupName) => new RevitTransactionGroupHandle(_doc, groupName);
         }
 
+        private sealed class RevitSubTransactionHandle : ISubTransactionHandle
+        {
+            private readonly SubTransaction _st;
+
+            public RevitSubTransactionHandle(Document doc)
+            {
+                _st = new SubTransaction(doc);
+            }
+
+            public bool IsStarted => _st.GetStatus() == TransactionStatus.Started;
+            public string Start() => _st.Start().ToString();
+            public string Commit() => _st.Commit().ToString();
+            public string RollBack() => _st.RollBack().ToString();
+            public void Dispose() => _st.Dispose();
+        }
+
+        public static ISubTransactionHandle CreateSubTransactionHandle(Document doc) =>
+            new RevitSubTransactionHandle(doc);
+
         /// <summary>
         /// Executes temporary graphics or export work inside a failure-protected transaction
-        /// that is always rolled back (even on exceptions).
+        /// that is always rolled back (even on exceptions), returning ROLLBACK_PENDING if rollback is not confirmed.
         /// </summary>
-        public static void RunRolledBack(
+        public static ToolResult RunRolledBack(
             Document doc,
             string transactionName,
             Action<List<string>> action,
             List<string> warningsOut = null)
         {
-            TransactionLifecycle.RunRolledBack(new RevitTransactionHost(doc), transactionName, action, warningsOut);
+            return TransactionLifecycle.RunRolledBack(new RevitTransactionHost(doc), transactionName, action, warningsOut);
         }
 
         private sealed class RevitStairsEditScopeHandle : IEditScopeHandle

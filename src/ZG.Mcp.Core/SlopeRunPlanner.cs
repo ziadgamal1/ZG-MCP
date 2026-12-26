@@ -5,6 +5,21 @@ using Newtonsoft.Json.Linq;
 
 namespace ZG.Mcp.Core
 {
+    public enum MepRunOwnerKind
+    {
+        Other = 0,
+        Pipe = 1,
+        PipeFitting = 2,
+        PipeAccessory = 3,
+        Duct = 4,
+        DuctFitting = 5,
+        DuctAccessory = 6,
+        CableTray = 7,
+        CableTrayFitting = 8,
+        Conduit = 9,
+        ConduitFitting = 10
+    }
+
     public sealed class PipeSegmentInput
     {
         public long Id { get; }
@@ -54,6 +69,145 @@ namespace ZG.Mcp.Core
     public static class SlopeRunPlanner
     {
         public const double DefaultCoincidentToleranceMm = 1.0;
+
+        /// <summary>
+        /// Only fittings and accessories matching the run's curve kind may bridge two segments in a run.
+        /// Any other owner (such as mechanical equipment or plumbing fixtures) ends the run.
+        /// </summary>
+        public static bool CanTraverseThroughOwner(MepRunOwnerKind runCurveKind, MepRunOwnerKind ownerKind)
+        {
+            switch (runCurveKind)
+            {
+                case MepRunOwnerKind.Pipe:
+                    return ownerKind == MepRunOwnerKind.PipeFitting || ownerKind == MepRunOwnerKind.PipeAccessory;
+                case MepRunOwnerKind.Duct:
+                    return ownerKind == MepRunOwnerKind.DuctFitting || ownerKind == MepRunOwnerKind.DuctAccessory;
+                case MepRunOwnerKind.CableTray:
+                    return ownerKind == MepRunOwnerKind.CableTrayFitting;
+                case MepRunOwnerKind.Conduit:
+                    return ownerKind == MepRunOwnerKind.ConduitFitting;
+                default:
+                    return false;
+            }
+        }
+
+        /// <summary>
+        /// Finds selected pipe IDs reachable from one end of a pipe directly (pipe-to-pipe) or
+        /// through pipe fittings and pipe accessories only. Any other owner ends the search.
+        /// </summary>
+        public static List<long> FindConnectedSelectedPipesAtEnd(
+            long selfPipeId,
+            IEnumerable<long> directNeighborOwnerIds,
+            ISet<long> selectedPipeIds,
+            Func<long, MepRunOwnerKind> getOwnerKind,
+            Func<long, IEnumerable<long>> getConnectedOwnerIds)
+        {
+            var result = new List<long>();
+            if (directNeighborOwnerIds == null || selectedPipeIds == null || selectedPipeIds.Count == 0 || getOwnerKind == null)
+                return result;
+
+            var visited = new HashSet<long> { selfPipeId };
+            var foundPipes = new HashSet<long>();
+            var queue = new Queue<long>();
+
+            foreach (long ownerId in directNeighborOwnerIds)
+            {
+                if (ownerId == selfPipeId) continue;
+                MepRunOwnerKind kind = getOwnerKind(ownerId);
+                if (kind == MepRunOwnerKind.Pipe)
+                {
+                    if (selectedPipeIds.Contains(ownerId) && foundPipes.Add(ownerId))
+                        result.Add(ownerId);
+                    continue;
+                }
+
+                if (CanTraverseThroughOwner(MepRunOwnerKind.Pipe, kind) && visited.Add(ownerId))
+                {
+                    queue.Enqueue(ownerId);
+                }
+            }
+
+            while (queue.Count > 0)
+            {
+                long currId = queue.Dequeue();
+                IEnumerable<long> neighbors = getConnectedOwnerIds?.Invoke(currId);
+                if (neighbors == null) continue;
+
+                foreach (long ownerId in neighbors)
+                {
+                    if (ownerId == selfPipeId) continue;
+                    MepRunOwnerKind kind = getOwnerKind(ownerId);
+                    if (kind == MepRunOwnerKind.Pipe)
+                    {
+                        if (selectedPipeIds.Contains(ownerId) && foundPipes.Add(ownerId))
+                            result.Add(ownerId);
+                        continue;
+                    }
+
+                    if (CanTraverseThroughOwner(MepRunOwnerKind.Pipe, kind) && visited.Add(ownerId))
+                    {
+                        queue.Enqueue(ownerId);
+                    }
+                }
+            }
+
+            return result;
+        }
+
+        /// <summary>
+        /// Walks a single connected curve run (for wholeRun: true), traversing only same-kind curves
+        /// and their fittings/accessories. Any other owner (such as equipment) ends the run.
+        /// </summary>
+        public static List<long> WalkConnectedCurveRun(
+            long startCurveId,
+            MepRunOwnerKind runCurveKind,
+            int maxDepth,
+            Func<long, MepRunOwnerKind> getOwnerKind,
+            Func<long, IEnumerable<long>> getConnectedOwnerIds)
+        {
+            var curveIds = new List<long>();
+            if (getOwnerKind == null || getConnectedOwnerIds == null)
+                return curveIds;
+
+            if (runCurveKind != MepRunOwnerKind.Pipe &&
+                runCurveKind != MepRunOwnerKind.Duct &&
+                runCurveKind != MepRunOwnerKind.CableTray &&
+                runCurveKind != MepRunOwnerKind.Conduit)
+            {
+                return curveIds;
+            }
+
+            var visited = new HashSet<long> { startCurveId };
+            var queue = new Queue<(long Id, int Depth)>();
+            queue.Enqueue((startCurveId, 0));
+
+            while (queue.Count > 0)
+            {
+                var (currId, depth) = queue.Dequeue();
+                MepRunOwnerKind currKind = getOwnerKind(currId);
+                if (currKind == runCurveKind)
+                    curveIds.Add(currId);
+
+                if (depth >= maxDepth)
+                    continue;
+
+                IEnumerable<long> neighbors = getConnectedOwnerIds(currId);
+                if (neighbors == null) continue;
+
+                foreach (long nextId in neighbors)
+                {
+                    if (visited.Contains(nextId)) continue;
+                    MepRunOwnerKind nextKind = getOwnerKind(nextId);
+                    if (nextKind == runCurveKind || CanTraverseThroughOwner(runCurveKind, nextKind))
+                    {
+                        visited.Add(nextId);
+                        queue.Enqueue((nextId, depth + 1));
+                    }
+                }
+            }
+
+            return curveIds;
+        }
 
         private struct NeighborLink : IEquatable<NeighborLink>
         {
@@ -271,9 +425,14 @@ namespace ZG.Mcp.Core
 
                     Vec3Mm nextEntryPt = pipes[nextLink.Value.PipeIndex].GetEnd(nextLink.Value.NeighborEnd);
                     double gapXY = DistXY(exitPt, nextEntryPt);
-                    currentZ = gapXY <= coincidentToleranceMm
-                        ? nextZ
-                        : nextZ + gapXY * ratio;
+                    double origDeltaZ = nextEntryPt.Z - exitPt.Z;
+                    double expectedSlopeDeltaZ = gapXY <= coincidentToleranceMm ? 0.0 : gapXY * ratio;
+                    double explainedTolerance = Math.Max(coincidentToleranceMm, Math.Abs(expectedSlopeDeltaZ) + coincidentToleranceMm);
+
+                    // Preserve any real vertical offset across the fitting that exceeds what the horizontal slope explains.
+                    currentZ = Math.Abs(origDeltaZ) > explainedTolerance
+                        ? nextZ + origDeltaZ
+                        : nextZ + expectedSlopeDeltaZ;
 
                     curIdx = nextLink.Value.PipeIndex;
                     entryEnd = nextLink.Value.NeighborEnd;

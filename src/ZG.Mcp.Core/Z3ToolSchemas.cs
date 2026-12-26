@@ -262,6 +262,7 @@ namespace ZG.Mcp.Core
                     ["heightMm"] = new JObject { ["type"] = "number", ["description"] = "Target rectangular height in mm." },
                     ["slopePermille"] = new JObject { ["type"] = "number", ["description"] = "Target pipe slope in permille (‰, mm/m; keeps start elevation fixed)." },
                     ["slopePercent"] = new JObject { ["type"] = "number", ["description"] = "Target pipe slope in percent (%)." },
+                    ["allowPartial"] = new JObject { ["type"] = "boolean", ["description"] = "If true, keep valid segment updates when some fail; default false rolls back all changes if any segment fails." },
                     ["dry_run"] = DryRunProp()
                 },
                 ["required"] = new JArray("elementIds"),

@@ -95,44 +95,12 @@ namespace ZG.Mcp.Core
         private static bool TryParseOneToken(JToken tok, long maxId, out long value)
         {
             value = 0;
-            if (tok == null) return false;
-
-            if (tok.Type == JTokenType.Integer)
-            {
-                try
-                {
-                    long v = tok.Value<long>();
-                    if (v < 1L || v > maxId) return false;
-                    value = v;
-                    return true;
-                }
-                catch
-                {
-                    return false;
-                }
-            }
-
-            if (tok.Type == JTokenType.Float)
-            {
-                try
-                {
-                    double d = tok.Value<double>();
-                    if (double.IsNaN(d) || double.IsInfinity(d) || Math.Truncate(d) != d)
-                        return false;
-                    if (d < 1.0 || d > maxId)
-                        return false;
-                    long v = Convert.ToInt64(d);
-                    if (v < 1L || v > maxId) return false;
-                    value = v;
-                    return true;
-                }
-                catch
-                {
-                    return false;
-                }
-            }
-
-            return false;
+            if (!ToolArgumentValidator.TryExtractExactInt64(tok, out long parsed))
+                return false;
+            if (parsed < 1L || parsed > maxId)
+                return false;
+            value = parsed;
+            return true;
         }
 
         private static string FormatRawValue(JToken tok)
@@ -312,8 +280,8 @@ namespace ZG.Mcp.Core
 
                 return ToolResult.Error(
                     code,
-                    $"{errors.Count}/{totalRequested} parameter update(s) failed; rolled back all updates. First error: {firstMsg}",
-                    "Nothing was changed in the model. Fix the errors in data.errors and retry, or pass allowPartial: true to commit valid updates.",
+                    $"{errors.Count}/{totalRequested} parameter update(s) failed. First error: {firstMsg}",
+                    "Fix the errors in data.errors and retry, or pass allowPartial: true to commit valid updates.",
                     new JObject
                     {
                         ["updatedCount"] = 0,
@@ -329,7 +297,7 @@ namespace ZG.Mcp.Core
                 return ToolResult.Error(
                     errors[0]["code"]?.Value<string>() ?? "SET_PARAMETER_FAILED",
                     $"0/{totalRequested} parameter updates succeeded. First error: {firstMsg}",
-                    "Nothing was changed in the model. Inspect parameter names, storage types, and readOnly flags with get_element.",
+                    "Inspect parameter names, storage types, and readOnly flags with get_element.",
                     new JObject
                     {
                         ["updatedCount"] = 0,
@@ -402,6 +370,31 @@ namespace ZG.Mcp.Core
             return unexpected;
         }
 
+        public static HashSet<long> CollectUsedTypeIds(
+            IEnumerable<long> instanceTypeIds,
+            IEnumerable<long> instanceSubComponentTypeIds,
+            IEnumerable<long> instanceParameterElementIds,
+            IEnumerable<long> elementTypeParameterElementIds,
+            IEnumerable<long> routingPreferencePartIds)
+        {
+            var used = new HashSet<long>();
+            AddPositive(used, instanceTypeIds);
+            AddPositive(used, instanceSubComponentTypeIds);
+            AddPositive(used, instanceParameterElementIds);
+            AddPositive(used, elementTypeParameterElementIds);
+            AddPositive(used, routingPreferencePartIds);
+            return used;
+        }
+
+        private static void AddPositive(HashSet<long> target, IEnumerable<long> ids)
+        {
+            if (ids == null) return;
+            foreach (long id in ids)
+            {
+                if (id > 0) target.Add(id);
+            }
+        }
+
         public static ToolResult BuildInUseError(IReadOnlyList<PurgeDeletedElementInfo> unexpected)
         {
             IReadOnlyList<PurgeDeletedElementInfo> items = unexpected ?? Array.Empty<PurgeDeletedElementInfo>();
@@ -414,12 +407,234 @@ namespace ZG.Mcp.Core
             return ToolResult.Error(
                 "IN_USE",
                 $"Aborted purge because deleting the selected family type(s) would also delete {items.Count} dependent element(s): {preview}.",
-                "Nothing was purged (transaction rolled back). Filter by a narrower category or familyName, or inspect the reported dependent ids.",
+                "Filter by a narrower category or familyName, or inspect the reported dependent ids.",
                 new JObject
                 {
                     ["dependentIds"] = idArr,
                     ["dependentCount"] = items.Count
                 });
+        }
+    }
+
+    public interface ISubTransactionHandle : IDisposable
+    {
+        bool IsStarted { get; }
+        string Start();
+        string Commit();
+        string RollBack();
+    }
+
+    public sealed class ResizeDimensionOp
+    {
+        public string Name { get; }
+        public double RequestedMm { get; }
+        public Func<(bool Ok, string Error)> Apply { get; }
+        public Func<double?> ReadActualMm { get; }
+
+        public ResizeDimensionOp(
+            string name,
+            double requestedMm,
+            Func<(bool Ok, string Error)> apply,
+            Func<double?> readActualMm)
+        {
+            Name = name ?? string.Empty;
+            RequestedMm = requestedMm;
+            Apply = apply ?? throw new ArgumentNullException(nameof(apply));
+            ReadActualMm = readActualMm ?? throw new ArgumentNullException(nameof(readActualMm));
+        }
+    }
+
+    /// <summary>
+    /// Applies all dimension changes of one MEP element inside a single SubTransaction, verifies
+    /// every dimension after application, and rolls back all dimensions together on any failure.
+    /// </summary>
+    public static class MepResizeHelper
+    {
+        public const double DefaultSizeToleranceMm = 0.5;
+
+        public static bool TryApplyDimensionsAtomically(
+            Func<ISubTransactionHandle> createSubTransaction,
+            IReadOnlyList<ResizeDimensionOp> dimensions,
+            Action afterApplyBeforeCheck,
+            out string error,
+            out bool rollbackUnconfirmed,
+            out string rollbackStatus,
+            double toleranceMm = DefaultSizeToleranceMm)
+        {
+            error = null;
+            rollbackUnconfirmed = false;
+            rollbackStatus = null;
+
+            if (createSubTransaction == null)
+            {
+                error = "Missing SubTransaction factory.";
+                return false;
+            }
+            if (dimensions == null || dimensions.Count == 0)
+            {
+                error = "No target dimensions specified.";
+                return false;
+            }
+
+            using (ISubTransactionHandle subTx = createSubTransaction())
+            {
+                string startStatus = subTx.Start();
+                if (!string.Equals(startStatus, "Started", StringComparison.OrdinalIgnoreCase))
+                {
+                    error = $"Revit did not start resize SubTransaction (status: {startStatus}).";
+                    return false;
+                }
+
+                try
+                {
+                    for (int i = 0; i < dimensions.Count; i++)
+                    {
+                        ResizeDimensionOp dim = dimensions[i];
+                        var (ok, applyErr) = dim.Apply();
+                        if (!ok)
+                        {
+                            error = string.IsNullOrWhiteSpace(applyErr)
+                                ? $"Revit refused to set '{dim.Name}' to {dim.RequestedMm} mm."
+                                : applyErr;
+                            RollBackSubTx(subTx, out rollbackUnconfirmed, out rollbackStatus);
+                            return false;
+                        }
+                    }
+
+                    afterApplyBeforeCheck?.Invoke();
+
+                    for (int i = 0; i < dimensions.Count; i++)
+                    {
+                        ResizeDimensionOp dim = dimensions[i];
+                        double? actualMm = dim.ReadActualMm();
+                        if (!actualMm.HasValue || Math.Abs(actualMm.Value - dim.RequestedMm) > toleranceMm)
+                        {
+                            string actualText = actualMm.HasValue ? $"{Math.Round(actualMm.Value, 2)} mm" : "(unavailable)";
+                            error = $"Requested {dim.Name} ({Math.Round(dim.RequestedMm, 2)} mm) was not applied (actual: {actualText}).";
+                            RollBackSubTx(subTx, out rollbackUnconfirmed, out rollbackStatus);
+                            return false;
+                        }
+                    }
+
+                    string commitStatus = subTx.Commit();
+                    if (!string.Equals(commitStatus, "Committed", StringComparison.OrdinalIgnoreCase))
+                    {
+                        error = $"Resize SubTransaction did not commit (status: {commitStatus}).";
+                        if (subTx.IsStarted)
+                            RollBackSubTx(subTx, out rollbackUnconfirmed, out rollbackStatus);
+                        return false;
+                    }
+
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    error = $"Resize failed: {ex.Message}";
+                    if (subTx.IsStarted)
+                        RollBackSubTx(subTx, out rollbackUnconfirmed, out rollbackStatus);
+                    return false;
+                }
+            }
+        }
+
+        private static void RollBackSubTx(ISubTransactionHandle subTx, out bool unconfirmed, out string status)
+        {
+            unconfirmed = false;
+            status = "RolledBack";
+            if (subTx == null || !subTx.IsStarted)
+                return;
+
+            try
+            {
+                status = subTx.RollBack();
+            }
+            catch (Exception ex)
+            {
+                status = $"RollBack threw: {ex.Message}";
+                unconfirmed = true;
+                return;
+            }
+
+            if (!string.Equals(status, "RolledBack", StringComparison.OrdinalIgnoreCase))
+                unconfirmed = true;
+        }
+    }
+
+    /// <summary>
+    /// Formats size_and_slope results for atomic (default) vs allowPartial mode.
+    /// Does not claim rollback before TransactionLifecycle confirms RollBack().
+    /// </summary>
+    public static class SizeSlopeBatchHelper
+    {
+        public static ToolResult BuildResult(
+            int totalSegments,
+            JArray ids,
+            int sizedCount,
+            int slopedCount,
+            double? slopePermille,
+            JArray sizeErrors,
+            JArray slopeErrors,
+            bool allowPartial,
+            List<string> warnings)
+        {
+            ids = ids ?? new JArray();
+            sizeErrors = sizeErrors ?? new JArray();
+            slopeErrors = slopeErrors ?? new JArray();
+
+            int totalErrors = sizeErrors.Count + slopeErrors.Count;
+            if (!allowPartial && totalErrors > 0)
+            {
+                string firstReason = (sizeErrors.Count > 0 ? sizeErrors[0]["reason"] : slopeErrors[0]["reason"])?.Value<string>()
+                    ?? "Revit rejected one or more size/slope updates.";
+                return ToolResult.Error(
+                    "SIZE_SLOPE_FAILED",
+                    $"{totalErrors} size/slope update(s) failed across {totalSegments} segment(s). First error: {firstReason}",
+                    "Fix the errors in data.sizeErrors/data.slopeErrors and retry, or pass allowPartial: true to commit valid segments.",
+                    new JObject
+                    {
+                        ["sizedCount"] = 0,
+                        ["slopedCount"] = 0,
+                        ["wouldHaveSizedCount"] = sizedCount,
+                        ["wouldHaveSlopedCount"] = slopedCount,
+                        ["sizeErrors"] = sizeErrors,
+                        ["slopeErrors"] = slopeErrors
+                    });
+            }
+
+            if (sizedCount == 0 && slopedCount == 0 && totalErrors > 0)
+            {
+                string firstReason = (sizeErrors.Count > 0 ? sizeErrors[0]["reason"] : slopeErrors[0]["reason"])?.Value<string>()
+                    ?? "Revit rejected all requested size/slope updates.";
+                return ToolResult.Error(
+                    "SIZE_SLOPE_FAILED",
+                    $"0/{totalSegments} MEP segment(s) updated. First error: {firstReason}",
+                    "Check segment profile/read-only state and retry.",
+                    new JObject
+                    {
+                        ["sizedCount"] = 0,
+                        ["slopedCount"] = 0,
+                        ["sizeErrors"] = sizeErrors,
+                        ["slopeErrors"] = slopeErrors
+                    });
+            }
+
+            if (sizeErrors.Count > 0 && warnings != null)
+                warnings.Add($"{sizeErrors.Count} segment(s) could not be resized (see data.sizeErrors).");
+            if (slopeErrors.Count > 0 && warnings != null)
+                warnings.Add($"{slopeErrors.Count} pipe(s) could not be sloped (see data.slopeErrors).");
+
+            return ToolResult.Ok(
+                $"Updated {totalSegments} MEP segment(s) (sized: {sizedCount}, sloped: {slopedCount}).",
+                new JObject
+                {
+                    ["ids"] = ids,
+                    ["sizedCount"] = sizedCount,
+                    ["slopedCount"] = slopedCount,
+                    ["slopePermille"] = slopePermille.HasValue ? (JToken)slopePermille.Value : JValue.CreateNull(),
+                    ["sizeErrors"] = sizeErrors,
+                    ["slopeErrors"] = slopeErrors
+                },
+                warnings);
         }
     }
 }

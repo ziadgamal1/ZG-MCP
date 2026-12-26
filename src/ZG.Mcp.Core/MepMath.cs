@@ -670,6 +670,24 @@ namespace ZG.Mcp.Core
                     }))
                 };
 
+                var zMiddleList = new List<(string, List<Vec3Mm>)>
+                {
+                    ("x_z_y", CollapseCollinear(new[]
+                    {
+                        startMm,
+                        new Vec3Mm(effectiveEnd.X, startMm.Y, startMm.Z),
+                        new Vec3Mm(effectiveEnd.X, startMm.Y, effectiveEnd.Z),
+                        effectiveEnd
+                    })),
+                    ("y_z_x", CollapseCollinear(new[]
+                    {
+                        startMm,
+                        new Vec3Mm(startMm.X, effectiveEnd.Y, startMm.Z),
+                        new Vec3Mm(startMm.X, effectiveEnd.Y, effectiveEnd.Z),
+                        effectiveEnd
+                    }))
+                };
+
                 if (zFirst)
                 {
                     candidates.AddRange(zFirstList);
@@ -680,6 +698,8 @@ namespace ZG.Mcp.Core
                     candidates.AddRange(xyFirst);
                     candidates.AddRange(zFirstList);
                 }
+
+                candidates.AddRange(zMiddleList);
             }
 
             List<BboxMm> expandedObstacles = obstacles == null

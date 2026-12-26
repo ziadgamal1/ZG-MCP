@@ -538,13 +538,13 @@ namespace ZG.Mcp.Core.Tests
             Assert.False(actionRan);
             Assert.True(badStartGroup.Disposed);
 
-            // Group RollBack returns non-RolledBack -> must report error instead of dry-run Ok
+            // Group RollBack returns non-RolledBack -> must report ROLLBACK_PENDING instead of dry-run Ok
             var badRollbackGroup = new FakeTransactionGroupHandle { RollBackResult = "Error" };
             var host2 = new FakeTransactionHost(new FakeTransactionHandle(), badRollbackGroup);
             ToolResult res2 = TransactionLifecycle.RunWrite(host2, "ZG: dry", dryRun: true, _ => ToolResult.Ok("preview ok"));
             Assert.False(res2.IsOk);
-            Assert.Equal("TRANSACTION_FAILED", res2.Code);
-            Assert.Contains("roll back", res2.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.Equal("ROLLBACK_PENDING", res2.Code);
+            Assert.Contains("rollback", res2.Message, StringComparison.OrdinalIgnoreCase);
             Assert.True(badRollbackGroup.Disposed);
         }
 

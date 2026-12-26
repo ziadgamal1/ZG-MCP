@@ -88,7 +88,7 @@ namespace ZG.Mcp.Core
             {
                 if (!File.Exists(filePath)) return null;
                 string json = File.ReadAllText(filePath, Encoding.UTF8);
-                var session = JsonConvert.DeserializeObject<SessionInfo>(json);
+                var session = SafeJson.DeserializeObject<SessionInfo>(json);
                 if (session == null || session.Pid <= 0 || session.Port <= 0 || string.IsNullOrEmpty(session.Token))
                     return null;
                 return session;

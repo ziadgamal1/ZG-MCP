@@ -277,7 +277,7 @@ namespace ZG.Mcp.Shim
                     return false;
 
                 string body = await resp.Content.ReadAsStringAsync(cts.Token).ConfigureAwait(false);
-                var obj = JObject.Parse(body);
+                var obj = SafeJson.ParseObject(body);
                 return obj["ok"]?.Value<bool>() == true && obj["pid"]?.Value<int>() == session.Pid;
             }
             catch

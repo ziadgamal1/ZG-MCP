@@ -757,12 +757,17 @@ namespace ZG.Mcp.Core.Tests
             var succeeded = new JArray { new JObject { ["id"] = 1, ["name"] = "Comments", ["value"] = "ok" } };
             var errors = new JArray { new JObject { ["id"] = 2, ["name"] = "Area", ["code"] = "READ_ONLY", ["message"] = "Parameter 'Area' is read-only." } };
 
-            // Atomic default (allowPartial = false): fails and states nothing was changed
+            // Atomic default (allowPartial = false): fails without claiming rollback prematurely;
+            // TransactionLifecycle appends confirmed rollback text only after RollBack() returns RolledBack.
             ToolResult atomic = ParameterBatchHelper.BuildResult(2, succeeded, errors, allowPartial: false, warnings: new List<string>());
             Assert.False(atomic.IsOk);
-            Assert.Contains("nothing was changed", atomic.Fix, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("nothing was changed", atomic.Message + " " + atomic.Fix, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("rolled back", atomic.Message + " " + atomic.Fix, StringComparison.OrdinalIgnoreCase);
             Assert.Single((JArray)atomic.Data["errors"]);
             Assert.Equal(0, (int)atomic.Data["updatedCount"]);
+
+            ToolResult confirmedAtomic = RevitFailureHelper.AppendConfirmedRollbackNote(atomic);
+            Assert.Contains("nothing was changed", confirmedAtomic.Fix, StringComparison.OrdinalIgnoreCase);
 
             // allowPartial = true: commits succeeded updates and reports errors in data.errors + warning
             var warnList = new List<string>();
@@ -909,7 +914,9 @@ namespace ZG.Mcp.Core.Tests
             Assert.False(err.IsOk);
             Assert.Equal("IN_USE", err.Code);
             Assert.Contains("99", err.Message);
-            Assert.Contains("nothing was purged", err.Fix, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("rolled back", err.Message + " " + err.Fix, StringComparison.OrdinalIgnoreCase);
+            ToolResult confirmed = RevitFailureHelper.AppendConfirmedRollbackNote(err);
+            Assert.Contains("nothing was changed", confirmed.Fix, StringComparison.OrdinalIgnoreCase);
         }
 
         // =====================================================================

@@ -425,7 +425,8 @@ namespace ZG.Mcp.Revit.Tools
                 foreach (RouteLegMm leg in analysis.Legs)
                 {
                     MEPCurve seg = createSeg(RevitModellingHelpers.ToXyzFeet(leg.Start), RevitModellingHelpers.ToXyzFeet(leg.End));
-                    if (size != null) MepHelpers.ApplyCurveSize(seg, size);
+                    if (size != null && !MepHelpers.TryApplyCurveSize(seg, size, out ToolResult sizeFailErr))
+                        return sizeFailErr;
                     segments.Add(seg);
                     segmentIds.Add(RevitCompat.GetIdValue(seg.Id));
                 }
@@ -448,9 +449,14 @@ namespace ZG.Mcp.Revit.Tools
                     toOriginFeet,
                     excludeConnectorId: segments.Count == 1 ? startLegConnId : null);
 
-                // Best-effort connect both ends in isolated SubTransactions, checking commit status.
+                // Best-effort connect both ends in isolated SubTransactions, checking commit and rollback status.
                 EndConnectAttempt startAttempt = TryConnectLegEnd(doc, eFrom, fromConnId, firstSeg, startLegConnId);
+                if (startAttempt.RollbackPending)
+                    return RevitFailureHelper.BuildRollbackPendingResult($"connect route start {fromId.Value}", startAttempt.RollbackStatus, startAttempt.FailReason);
+
                 EndConnectAttempt endAttempt = TryConnectLegEnd(doc, eTo, toConnId, lastSeg, endLegConnId);
+                if (endAttempt.RollbackPending)
+                    return RevitFailureHelper.BuildRollbackPendingResult($"connect route end {toId.Value}", endAttempt.RollbackStatus, endAttempt.FailReason);
 
                 // Regenerate and re-acquire connectors after BOTH connection attempts so reported truth reflects final state.
                 doc.Regenerate();
@@ -696,6 +702,8 @@ namespace ZG.Mcp.Revit.Tools
             public bool Committed { get; set; }
             public long? NewFittingId { get; set; }
             public string FailReason { get; set; }
+            public bool RollbackPending { get; set; }
+            public string RollbackStatus { get; set; }
         }
 
         private static int? FindClosestOpenConnectorId(MEPCurve curve, XYZ targetFeet, int? excludeConnectorId)
@@ -802,7 +810,17 @@ namespace ZG.Mcp.Revit.Tools
                         fit = doc.Create.NewElbowFitting(existingEnd, legEnd);
                         if (fit == null)
                         {
-                            st.RollBack();
+                            TransactionStatus rbStatus = st.RollBack();
+                            if (rbStatus != TransactionStatus.RolledBack)
+                            {
+                                return new EndConnectAttempt
+                                {
+                                    Committed = false,
+                                    RollbackPending = true,
+                                    RollbackStatus = rbStatus.ToString(),
+                                    FailReason = "Revit returned null elbow fitting"
+                                };
+                            }
                             return new EndConnectAttempt { Committed = false, FailReason = "Revit returned null elbow fitting" };
                         }
                     }
@@ -823,7 +841,19 @@ namespace ZG.Mcp.Revit.Tools
                 catch (Exception ex)
                 {
                     if (st.GetStatus() == TransactionStatus.Started)
-                        st.RollBack();
+                    {
+                        TransactionStatus rbStatus = st.RollBack();
+                        if (rbStatus != TransactionStatus.RolledBack)
+                        {
+                            return new EndConnectAttempt
+                            {
+                                Committed = false,
+                                RollbackPending = true,
+                                RollbackStatus = rbStatus.ToString(),
+                                FailReason = ex.Message
+                            };
+                        }
+                    }
                     return new EndConnectAttempt { Committed = false, FailReason = ex.Message };
                 }
             }

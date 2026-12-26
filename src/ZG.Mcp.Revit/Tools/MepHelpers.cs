@@ -150,20 +150,44 @@ namespace ZG.Mcp.Revit.Tools
             return true;
         }
 
-        public static void ApplyCurveSize(MEPCurve curve, MepSizeSpec size)
+        public static bool TryApplyCurveSize(MEPCurve curve, MepSizeSpec size, out ToolResult errorResult)
         {
-            TryApplyCurveSize(curve, size, out _);
+            errorResult = null;
+            if (TryApplyCurveSize(curve, size, out string err, out bool rollbackUnconfirmed, out string rollbackStatus))
+                return true;
+
+            if (rollbackUnconfirmed)
+            {
+                string label = curve != null ? $"{curve.GetType().Name} {RevitCompat.GetIdValue(curve.Id)}" : "MEP segment";
+                errorResult = RevitFailureHelper.BuildRollbackPendingResult($"resize {label}", rollbackStatus, err);
+                return false;
+            }
+
+            errorResult = ToolResult.Error(
+                "SIZE_NOT_APPLIED",
+                err ?? "Requested MEP size could not be applied.",
+                "Verify the requested size matches the element profile (round vs rectangular) and valid routing/family size constraints.");
+            return false;
         }
 
-        public static bool TryApplyCurveSize(MEPCurve curve, MepSizeSpec size, out string error)
+        public static bool TryApplyCurveSize(
+            MEPCurve curve,
+            MepSizeSpec size,
+            out string error,
+            out bool rollbackUnconfirmed,
+            out string rollbackStatus)
         {
             error = null;
+            rollbackUnconfirmed = false;
+            rollbackStatus = null;
+
             if (curve == null || size == null)
             {
                 error = "Missing curve or size.";
                 return false;
             }
 
+            var dims = new List<ResizeDimensionOp>();
             if (curve is Pipe)
             {
                 if (size.Shape != MepShapeKind.Round)
@@ -171,89 +195,162 @@ namespace ZG.Mcp.Revit.Tools
                     error = $"Rectangular/2D size ({size.WidthMm}x{size.HeightMm} mm) is not valid for a pipe.";
                     return false;
                 }
-                return TrySetDoubleParam(curve, BuiltInParameter.RBS_PIPE_DIAMETER_PARAM, UnitConverter.MmToFeet(size.DiameterMm), "Diameter", out error);
+                dims.Add(BuildDimensionOp(curve, BuiltInParameter.RBS_PIPE_DIAMETER_PARAM, "Diameter", size.DiameterMm));
             }
-            if (curve is Conduit)
+            else if (curve is Conduit)
             {
                 if (size.Shape != MepShapeKind.Round)
                 {
                     error = $"Rectangular/2D size ({size.WidthMm}x{size.HeightMm} mm) is not valid for a conduit.";
                     return false;
                 }
-                return TrySetDoubleParam(curve, BuiltInParameter.RBS_CONDUIT_DIAMETER_PARAM, UnitConverter.MmToFeet(size.DiameterMm), "Diameter", out error);
+                dims.Add(BuildDimensionOp(curve, BuiltInParameter.RBS_CONDUIT_DIAMETER_PARAM, "Diameter", size.DiameterMm));
             }
-            if (curve is CableTray)
+            else if (curve is CableTray)
             {
                 double w = size.Shape == MepShapeKind.Rectangular ? size.WidthMm : size.DiameterMm;
                 double h = size.Shape == MepShapeKind.Rectangular ? size.HeightMm : Math.Max(50.0, size.DiameterMm * 0.5);
-                if (!TrySetDoubleParam(curve, BuiltInParameter.RBS_CABLETRAY_WIDTH_PARAM, UnitConverter.MmToFeet(w), "Width", out error))
-                    return false;
-                return TrySetDoubleParam(curve, BuiltInParameter.RBS_CABLETRAY_HEIGHT_PARAM, UnitConverter.MmToFeet(h), "Height", out error);
+                dims.Add(BuildDimensionOp(curve, BuiltInParameter.RBS_CABLETRAY_WIDTH_PARAM, "Width", w));
+                dims.Add(BuildDimensionOp(curve, BuiltInParameter.RBS_CABLETRAY_HEIGHT_PARAM, "Height", h));
             }
-            if (curve is Duct)
+            else if (curve is Duct)
             {
                 if (size.Shape == MepShapeKind.Round)
                 {
-                    return TrySetDoubleParam(curve, BuiltInParameter.RBS_CURVE_DIAMETER_PARAM, UnitConverter.MmToFeet(size.DiameterMm), "Diameter", out error);
+                    dims.Add(BuildDimensionOp(curve, BuiltInParameter.RBS_CURVE_DIAMETER_PARAM, "Diameter", size.DiameterMm));
                 }
-                if (!TrySetDoubleParam(curve, BuiltInParameter.RBS_CURVE_WIDTH_PARAM, UnitConverter.MmToFeet(size.WidthMm), "Width", out error))
-                    return false;
-                return TrySetDoubleParam(curve, BuiltInParameter.RBS_CURVE_HEIGHT_PARAM, UnitConverter.MmToFeet(size.HeightMm), "Height", out error);
+                else
+                {
+                    dims.Add(BuildDimensionOp(curve, BuiltInParameter.RBS_CURVE_WIDTH_PARAM, "Width", size.WidthMm));
+                    dims.Add(BuildDimensionOp(curve, BuiltInParameter.RBS_CURVE_HEIGHT_PARAM, "Height", size.HeightMm));
+                }
+            }
+            else
+            {
+                error = $"Unsupported MEP curve type '{curve.GetType().Name}'.";
+                return false;
             }
 
-            error = $"Unsupported MEP curve type '{curve.GetType().Name}'.";
-            return false;
+            Document doc = curve.Document;
+            return MepResizeHelper.TryApplyDimensionsAtomically(
+                () => RevitTransactionHelper.CreateSubTransactionHandle(doc),
+                dims,
+                () => doc.Regenerate(),
+                out error,
+                out rollbackUnconfirmed,
+                out rollbackStatus);
+        }
+
+        private static ResizeDimensionOp BuildDimensionOp(MEPCurve curve, BuiltInParameter bip, string label, double targetMm)
+        {
+            double targetFeet = UnitConverter.MmToFeet(targetMm);
+            return new ResizeDimensionOp(
+                label,
+                targetMm,
+                apply: () =>
+                {
+                    bool ok = TrySetDoubleParam(curve, bip, targetFeet, label, out string err);
+                    return (ok, err);
+                },
+                readActualMm: () =>
+                {
+                    Parameter p = curve.get_Parameter(bip);
+                    if (p == null || !p.HasValue) return null;
+                    return UnitConverter.FeetToMm(p.AsDouble(), 4);
+                });
+        }
+
+        public static MepRunOwnerKind ClassifyRunOwner(Element el)
+        {
+            if (el == null || el is MEPSystem)
+                return MepRunOwnerKind.Other;
+
+            if (el is Pipe) return MepRunOwnerKind.Pipe;
+            if (el is Duct) return MepRunOwnerKind.Duct;
+            if (el is CableTray) return MepRunOwnerKind.CableTray;
+            if (el is Conduit) return MepRunOwnerKind.Conduit;
+
+            if (el.Category == null)
+                return MepRunOwnerKind.Other;
+
+            long catId = RevitCompat.GetIdValue(el.Category.Id);
+            if (catId == (long)BuiltInCategory.OST_PipeFitting) return MepRunOwnerKind.PipeFitting;
+            if (catId == (long)BuiltInCategory.OST_PipeAccessory) return MepRunOwnerKind.PipeAccessory;
+            if (catId == (long)BuiltInCategory.OST_DuctFitting) return MepRunOwnerKind.DuctFitting;
+            if (catId == (long)BuiltInCategory.OST_DuctAccessory) return MepRunOwnerKind.DuctAccessory;
+            if (catId == (long)BuiltInCategory.OST_CableTrayFitting) return MepRunOwnerKind.CableTrayFitting;
+            if (catId == (long)BuiltInCategory.OST_ConduitFitting) return MepRunOwnerKind.ConduitFitting;
+            return MepRunOwnerKind.Other;
+        }
+
+        private static IEnumerable<long> GetConnectedOwnerIds(Document doc, long elementId)
+        {
+            Element el = doc.GetElement(RevitCompat.CreateElementId(elementId));
+            if (el == null) yield break;
+
+            var seen = new HashSet<long> { elementId };
+            foreach (Connector conn in GetConnectors(el))
+            {
+                if (conn == null || !conn.IsConnected) continue;
+                foreach (Connector other in conn.AllRefs)
+                {
+                    if (other?.Owner == null || other.Owner is MEPSystem) continue;
+                    long oid = RevitCompat.GetIdValue(other.Owner.Id);
+                    if (seen.Add(oid))
+                        yield return oid;
+                }
+            }
         }
 
         public static List<long> GetConnectedPipeIdsAtEnd(Pipe pipe, XYZ endPointFeet, HashSet<long> selectedPipeIds)
         {
-            var result = new List<long>();
             if (pipe == null || endPointFeet == null || selectedPipeIds == null || selectedPipeIds.Count == 0)
-                return result;
+                return new List<long>();
 
             Connector startConn = FindClosestConnector(pipe, endPointFeet, openOnly: false);
             if (startConn == null || !startConn.IsConnected)
-                return result;
+                return new List<long>();
 
+            Document doc = pipe.Document;
             long selfId = RevitCompat.GetIdValue(pipe.Id);
-            var visitedElements = new HashSet<long> { selfId };
-            var foundPipes = new HashSet<long>();
-            var queue = new Queue<Connector>();
-            queue.Enqueue(startConn);
-
-            while (queue.Count > 0)
+            var directOwners = new List<long>();
+            foreach (Connector other in startConn.AllRefs)
             {
-                Connector curr = queue.Dequeue();
-                foreach (Connector other in curr.AllRefs)
-                {
-                    if (other?.Owner == null || other.Owner is MEPSystem) continue;
-                    long ownerId = RevitCompat.GetIdValue(other.Owner.Id);
-                    if (ownerId == selfId) continue;
-
-                    if (selectedPipeIds.Contains(ownerId))
-                    {
-                        if (foundPipes.Add(ownerId))
-                            result.Add(ownerId);
-                        continue;
-                    }
-
-                    // Traverse through intermediate fittings/accessories (elbows, couplings, reducers, tees, valves),
-                    // but do not cross unselected MEPCurve segments.
-                    if (other.Owner is MEPCurve)
-                        continue;
-
-                    if (visitedElements.Add(ownerId))
-                    {
-                        foreach (Connector nextConn in GetConnectors(other.Owner))
-                        {
-                            if (nextConn != null && nextConn.IsConnected)
-                                queue.Enqueue(nextConn);
-                        }
-                    }
-                }
+                if (other?.Owner == null || other.Owner is MEPSystem) continue;
+                long ownerId = RevitCompat.GetIdValue(other.Owner.Id);
+                if (ownerId != selfId)
+                    directOwners.Add(ownerId);
             }
 
-            return result;
+            return SlopeRunPlanner.FindConnectedSelectedPipesAtEnd(
+                selfId,
+                directOwners,
+                selectedPipeIds,
+                id => ClassifyRunOwner(doc.GetElement(RevitCompat.CreateElementId(id))),
+                id => GetConnectedOwnerIds(doc, id));
+        }
+
+        public static List<MEPCurve> WalkMepCurveRun(Document doc, MEPCurve startCurve, int maxDepth)
+        {
+            var curves = new List<MEPCurve>();
+            if (doc == null || startCurve == null)
+                return curves;
+
+            MepRunOwnerKind curveKind = ClassifyRunOwner(startCurve);
+            long startId = RevitCompat.GetIdValue(startCurve.Id);
+            List<long> curveIds = SlopeRunPlanner.WalkConnectedCurveRun(
+                startId,
+                curveKind,
+                maxDepth,
+                id => ClassifyRunOwner(doc.GetElement(RevitCompat.CreateElementId(id))),
+                id => GetConnectedOwnerIds(doc, id));
+
+            foreach (long cid in curveIds)
+            {
+                if (doc.GetElement(RevitCompat.CreateElementId(cid)) is MEPCurve mc)
+                    curves.Add(mc);
+            }
+            return curves;
         }
 
         public static double GetCurveNominalSizeMm(MEPCurve curve)

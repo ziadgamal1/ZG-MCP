@@ -491,12 +491,12 @@ namespace ZG.Mcp.Revit.Tools
                         out string verifyErr))
                     {
                         string tplHint = scopeControlledByTemplate || (!view.IsTemplate && RevitCompat.IsValidId(view.ViewTemplateId))
-                            ? " Check whether a view template or non-rectangular crop shape controls this view."
-                            : " Check whether a scope box, non-rectangular crop shape, or view constraint prevented the crop change.";
+                            ? "Check whether a view template or non-rectangular crop shape controls this view."
+                            : "Check whether a scope box, non-rectangular crop shape, or view constraint prevented the crop change.";
                         return ToolResult.Error(
                             "CROP_NOT_APPLIED",
                             verifyErr,
-                            "Nothing was changed in the model." + tplHint);
+                            tplHint);
                     }
                 }
                 else if (cropActive.HasValue)
@@ -836,11 +836,8 @@ namespace ZG.Mcp.Revit.Tools
             if (widthPx < 256) widthPx = 256;
             if (widthPx > 2048) widthPx = 2048;
 
-            if (!RevitModellingHelpers.TryParseElementIds(args?["highlight_ids"], "highlight_ids", out List<ElementId> highlightIds, out bool hasHighlightIds, out ToolResult idErr))
+            if (!RevitModellingHelpers.TryParseElementIds(args?["highlight_ids"], "highlight_ids", out List<ElementId> highlightIds, out _, out ToolResult idErr))
                 return idErr;
-
-            if (hasHighlightIds && highlightIds.Count == 0)
-                return ToolResult.Error("INVALID_PARAMS", "'highlight_ids' was provided as an empty array.", "Provide at least one element id or omit 'highlight_ids'.");
 
             if (highlightIds.Count > 0)
             {
@@ -885,7 +882,7 @@ namespace ZG.Mcp.Revit.Tools
                 {
                     // Apply temporary highlight overrides / crop inside a failure-protected rolled-back transaction so
                     // the model and undo stack are 100% untouched afterward.
-                    RevitTransactionHelper.RunRolledBack(doc, "ZG: view capture temporary graphics", txWarnings =>
+                    ToolResult rollbackErr = RevitTransactionHelper.RunRolledBack(doc, "ZG: view capture temporary graphics", txWarnings =>
                     {
                         if (highlightIds.Count > 0)
                         {
@@ -930,6 +927,8 @@ namespace ZG.Mcp.Revit.Tools
                         doc.Regenerate();
                         doc.ExportImage(opts);
                     }, warnings);
+                    if (rollbackErr != null)
+                        return rollbackErr;
                 }
                 else
                 {

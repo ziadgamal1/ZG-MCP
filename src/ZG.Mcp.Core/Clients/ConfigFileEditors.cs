@@ -125,7 +125,7 @@ namespace ZG.Mcp.Core.Clients
             error = null;
             try
             {
-                JToken parsed = JToken.Parse(content);
+                JToken parsed = SafeJson.ParseToken(content);
                 if (!(parsed is JObject obj))
                 {
                     error = "JSON root must be an object.";

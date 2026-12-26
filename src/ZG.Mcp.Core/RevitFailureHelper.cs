@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.ExceptionServices;
+using Newtonsoft.Json.Linq;
 
 namespace ZG.Mcp.Core
 {
@@ -39,6 +41,39 @@ namespace ZG.Mcp.Core
             return cleanText;
         }
 
+        public static ToolResult BuildRollbackPendingResult(
+            string operationName,
+            string rollbackStatus,
+            string contextDetail = null,
+            JToken data = null)
+        {
+            string statusText = string.IsNullOrWhiteSpace(rollbackStatus) ? "(unknown)" : rollbackStatus.Trim();
+            string extra = string.IsNullOrWhiteSpace(contextDetail) ? string.Empty : $" Context: {contextDetail}";
+            return ToolResult.Error(
+                "ROLLBACK_PENDING",
+                $"Revit rollback for '{operationName}' did not confirm RolledBack (status: {statusText}); the outcome is unknown.{extra}",
+                "The rollback outcome is unknown; do NOT retry. Check the Revit model and undo history to verify its state.",
+                data);
+        }
+
+        public static ToolResult AppendConfirmedRollbackNote(ToolResult errorResult)
+        {
+            if (errorResult == null || errorResult.IsOk)
+                return errorResult;
+
+            if (string.Equals(errorResult.Code, "ROLLBACK_PENDING", StringComparison.Ordinal) ||
+                string.Equals(errorResult.Code, "COMMIT_PENDING", StringComparison.Ordinal))
+            {
+                return errorResult;
+            }
+
+            const string confirmed = "Transaction rolled back; nothing was changed in the model.";
+            string fix = string.IsNullOrWhiteSpace(errorResult.Fix)
+                ? confirmed
+                : $"{confirmed} {errorResult.Fix}";
+            return ToolResult.Error(errorResult.Code, errorResult.Message, fix, errorResult.Data);
+        }
+
         public static ToolResult BuildCommitFailureResult(
             string transactionName,
             string status,
@@ -65,6 +100,24 @@ namespace ZG.Mcp.Core
                     "The commit outcome is unknown; do NOT retry blindly. Check the Revit model and undo history to verify whether the change took effect.");
             }
 
+            bool rollbackConfirmed = string.Equals(status, "RolledBack", StringComparison.OrdinalIgnoreCase);
+
+            if (!rollbackConfirmed)
+            {
+                var contextParts = new List<string>();
+                if (errors != null && errors.Count > 0)
+                {
+                    for (int i = 0; i < errors.Count; i++)
+                        contextParts.Add(FormatFailure(errors[i].Message, errors[i].ElementIds));
+                }
+                if (warnings != null && warnings.Count > 0)
+                {
+                    contextParts.Add("Warnings: " + string.Join("; ", warnings));
+                }
+                string detail = contextParts.Count > 0 ? string.Join("; ", contextParts) : null;
+                return BuildRollbackPendingResult(transactionName, status, detail);
+            }
+
             if (errors != null && errors.Count > 0)
             {
                 var parts = new List<string>(errors.Count);
@@ -87,19 +140,20 @@ namespace ZG.Mcp.Core
             return ToolResult.Error(
                 "TRANSACTION_FAILED",
                 $"Revit did not commit '{transactionName}' (status: {status}).{warnDetail}",
-                "Resolve the Revit failure/constraint and retry.");
+                "Nothing was changed in the model. Resolve the Revit failure/constraint and retry.");
         }
 
         public static ToolResult BuildDryRunGroupError(string transactionName, string phase, string status)
         {
-            string fix = string.Equals(phase, "roll back", StringComparison.OrdinalIgnoreCase)
-                ? "Dry-run rollback did not confirm RolledBack; check the Revit model and undo history before continuing."
-                : "Finish any active Revit command or transaction and retry.";
+            if (string.Equals(phase, "roll back", StringComparison.OrdinalIgnoreCase))
+            {
+                return BuildRollbackPendingResult(transactionName + " (dry run)", status);
+            }
 
             return ToolResult.Error(
                 "TRANSACTION_FAILED",
                 $"Revit dry-run transaction group failed to {phase} '{transactionName}' (status: {status}).",
-                fix);
+                "Finish any active Revit command or transaction and retry.");
         }
 
         public static string FormatDialogWarning(string dialogId, string text, bool dismissed = true)
@@ -194,7 +248,112 @@ namespace ZG.Mcp.Core
     /// </summary>
     public static class TransactionLifecycle
     {
-        public static void RunRolledBack(
+        private static bool IsStartedStatus(string status) =>
+            string.Equals(status, "Started", StringComparison.OrdinalIgnoreCase);
+
+        private static bool IsCommittedStatus(string status) =>
+            string.Equals(status, "Committed", StringComparison.OrdinalIgnoreCase);
+
+        private static bool IsRolledBackStatus(string status) =>
+            string.Equals(status, "RolledBack", StringComparison.OrdinalIgnoreCase);
+
+        private static bool TryConfirmRollBack(ITransactionHandle tx, out string status)
+        {
+            status = "RolledBack";
+            if (tx == null || !tx.IsStarted)
+                return true;
+
+            try
+            {
+                status = tx.RollBack();
+            }
+            catch (Exception ex)
+            {
+                status = $"RollBack threw: {ex.Message}";
+                return false;
+            }
+
+            return IsRolledBackStatus(status);
+        }
+
+        private static bool TryConfirmRollBack(ITransactionGroupHandle tg, out string status)
+        {
+            status = "RolledBack";
+            if (tg == null || !tg.IsStarted)
+                return true;
+
+            try
+            {
+                status = tg.RollBack();
+            }
+            catch (Exception ex)
+            {
+                status = $"RollBack threw: {ex.Message}";
+                return false;
+            }
+
+            return IsRolledBackStatus(status);
+        }
+
+        private static bool TryConfirmCancelScope(IEditScopeHandle scope, out string status)
+        {
+            status = "RolledBack";
+            if (scope == null || !scope.IsActive)
+                return true;
+
+            try
+            {
+                scope.Cancel();
+            }
+            catch (Exception ex)
+            {
+                status = $"Cancel threw: {ex.Message}";
+                return false;
+            }
+
+            if (scope.IsActive)
+            {
+                status = "ScopeStillActive";
+                return false;
+            }
+
+            return true;
+        }
+
+        private static bool TryRollbackInnerAndCancelScope(
+            ITransactionHandle tx,
+            IEditScopeHandle scope,
+            string scopeName,
+            string contextDetail,
+            JToken data,
+            out ToolResult pendingError)
+        {
+            pendingError = null;
+
+            if (tx != null && tx.IsStarted && !TryConfirmRollBack(tx, out string txRbStatus))
+            {
+                // Still best-effort cancel the outer scope, but report ROLLBACK_PENDING regardless.
+                TryConfirmCancelScope(scope, out _);
+                pendingError = RevitFailureHelper.BuildRollbackPendingResult(scopeName, txRbStatus, contextDetail, data);
+                return false;
+            }
+
+            if (scope != null && scope.IsActive && !TryConfirmCancelScope(scope, out string scopeCancelStatus))
+            {
+                pendingError = RevitFailureHelper.BuildRollbackPendingResult(scopeName, scopeCancelStatus, contextDetail, data);
+                return false;
+            }
+
+            return true;
+        }
+
+        /// <summary>
+        /// Runs scratch work inside a transaction and confirms RollBack() == RolledBack.
+        /// Returns null when the action succeeded and rollback was confirmed; returns ROLLBACK_PENDING
+        /// whenever rollback is not confirmed (even if the action threw). Rethrows an action exception
+        /// only after rollback is confirmed RolledBack.
+        /// </summary>
+        public static ToolResult RunRolledBack(
             ITransactionHost host,
             string transactionName,
             Action<List<string>> action,
@@ -202,24 +361,38 @@ namespace ZG.Mcp.Core
         {
             var localWarnings = warningsOut ?? new List<string>();
             IReadOnlyList<string> capturedWarnings;
+            Exception actionException = null;
 
             using (ITransactionHandle tx = host.CreateTransaction(transactionName))
             {
+                string startStatus = tx.Start();
+                if (!IsStartedStatus(startStatus))
+                {
+                    return ToolResult.Error(
+                        "TRANSACTION_FAILED",
+                        $"Revit did not start transaction '{transactionName}' (status: {startStatus}).",
+                        "Finish any active Revit command or transaction and retry.");
+                }
+
                 try
                 {
-                    string startStatus = tx.Start();
-                    if (!string.Equals(startStatus, "Started", StringComparison.OrdinalIgnoreCase))
-                        throw new InvalidOperationException($"Revit did not start transaction '{transactionName}' (status: {startStatus}).");
-
                     tx.ConfigureFailureHandling();
                     action(localWarnings);
                 }
-                finally
+                catch (Exception ex)
                 {
-                    if (tx.IsStarted)
-                        tx.RollBack();
-                    capturedWarnings = tx.CapturedWarnings;
+                    actionException = ex;
                 }
+
+                if (tx.IsStarted && !TryConfirmRollBack(tx, out string rbStatus))
+                {
+                    return RevitFailureHelper.BuildRollbackPendingResult(
+                        transactionName,
+                        rbStatus,
+                        actionException?.Message);
+                }
+
+                capturedWarnings = tx.CapturedWarnings;
             }
 
             if (warningsOut != null && capturedWarnings != null)
@@ -230,6 +403,13 @@ namespace ZG.Mcp.Core
                         warningsOut.Add(w);
                 }
             }
+
+            if (actionException != null)
+            {
+                ExceptionDispatchInfo.Capture(actionException).Throw();
+            }
+
+            return null;
         }
 
         public static ToolResult RunWrite(
@@ -243,7 +423,7 @@ namespace ZG.Mcp.Core
                 using (ITransactionGroupHandle tg = host.CreateTransactionGroup(transactionName + " (dry run)"))
                 {
                     string groupStart = tg.Start();
-                    if (!string.Equals(groupStart, "Started", StringComparison.OrdinalIgnoreCase))
+                    if (!IsStartedStatus(groupStart))
                     {
                         return RevitFailureHelper.BuildDryRunGroupError(transactionName, "start", groupStart);
                     }
@@ -258,13 +438,13 @@ namespace ZG.Mcp.Core
                         innerResult = ToolResult.Error("TOOL_ERROR", ex.Message, "Check arguments and Revit model state.");
                     }
 
-                    if (tg.IsStarted)
+                    if (tg.IsStarted && !TryConfirmRollBack(tg, out string rollbackStatus))
                     {
-                        string rollbackStatus = tg.RollBack();
-                        if (!string.Equals(rollbackStatus, "RolledBack", StringComparison.OrdinalIgnoreCase))
-                        {
-                            return RevitFailureHelper.BuildDryRunGroupError(transactionName, "roll back", rollbackStatus);
-                        }
+                        return RevitFailureHelper.BuildRollbackPendingResult(
+                            transactionName + " (dry run)",
+                            rollbackStatus,
+                            innerResult?.IsOk == false ? innerResult.Message : null,
+                            innerResult?.Data);
                     }
 
                     return innerResult;
@@ -277,7 +457,8 @@ namespace ZG.Mcp.Core
         /// <summary>
         /// Runs work inside a Revit EditScope (such as StairsEditScope) plus an inner failure-protected
         /// transaction. Both inner commit and scope commit route failures through IFailuresPreprocessor.
-        /// Any error, exception, or dry_run cancels the entire scope so nothing persists.
+        /// Every rollback and edit-scope cancellation is verified before claiming nothing was changed;
+        /// any unconfirmed rollback or stuck scope returns ROLLBACK_PENDING.
         /// </summary>
         public static ToolResult RunInEditScope(
             ITransactionHost host,
@@ -301,7 +482,9 @@ namespace ZG.Mcp.Core
                     elementId = scope.Start();
                     if (elementId <= 0)
                     {
-                        if (scope.IsActive) scope.Cancel();
+                        if (!TryConfirmCancelScope(scope, out string cancelStatus))
+                            return RevitFailureHelper.BuildRollbackPendingResult(scopeName, cancelStatus, "Edit scope did not return a valid element id.");
+
                         return ToolResult.Error(
                             "TRANSACTION_FAILED",
                             $"Revit did not start edit scope '{scopeName}'.",
@@ -310,10 +493,9 @@ namespace ZG.Mcp.Core
                 }
                 catch (Exception ex)
                 {
-                    if (scope.IsActive)
-                    {
-                        try { scope.Cancel(); } catch { }
-                    }
+                    if (!TryConfirmCancelScope(scope, out string cancelStatus))
+                        return RevitFailureHelper.BuildRollbackPendingResult(scopeName, cancelStatus, ex.Message);
+
                     return ToolResult.Error("TRANSACTION_FAILED", $"Failed to start edit scope '{scopeName}': {ex.Message}", "Finish any active Revit edit mode and retry.");
                 }
 
@@ -324,13 +506,15 @@ namespace ZG.Mcp.Core
                     try
                     {
                         string startStatus = tx.Start();
-                        if (!string.Equals(startStatus, "Started", StringComparison.OrdinalIgnoreCase))
+                        if (!IsStartedStatus(startStatus))
                         {
-                            if (scope.IsActive) scope.Cancel();
+                            if (!TryConfirmCancelScope(scope, out string cancelStatus))
+                                return RevitFailureHelper.BuildRollbackPendingResult(scopeName, cancelStatus, $"Inner transaction start status: {startStatus}");
+
                             return ToolResult.Error(
                                 "TRANSACTION_FAILED",
                                 $"Revit did not start inner transaction for '{scopeName}' (status: {startStatus}).",
-                                "Nothing was changed in the model. Finish any active command and retry.");
+                                "Edit scope cancelled; nothing was changed in the model. Finish any active command and retry.");
                         }
 
                         tx.ConfigureFailureHandling();
@@ -338,29 +522,34 @@ namespace ZG.Mcp.Core
                     }
                     catch (Exception ex)
                     {
-                        if (tx.IsStarted) { try { tx.RollBack(); } catch { } }
-                        if (scope.IsActive) { try { scope.Cancel(); } catch { } }
-                        return ToolResult.Error("TOOL_ERROR", ex.Message, "Nothing was changed in the model. Check arguments and Revit model state.");
+                        if (!TryRollbackInnerAndCancelScope(tx, scope, scopeName, ex.Message, null, out ToolResult pendingErr))
+                            return pendingErr;
+
+                        return ToolResult.Error("TOOL_ERROR", ex.Message, "Transaction rolled back; nothing was changed in the model. Check arguments and Revit model state.");
                     }
 
                     if (result == null)
                     {
-                        if (tx.IsStarted) tx.RollBack();
-                        if (scope.IsActive) scope.Cancel();
-                        return ToolResult.Error("TOOL_ERROR", "Edit scope tool returned null result.", "Check Activity Log.");
+                        if (!TryRollbackInnerAndCancelScope(tx, scope, scopeName, "Edit scope tool returned null result.", null, out ToolResult pendingErr))
+                            return pendingErr;
+
+                        return ToolResult.Error("TOOL_ERROR", "Edit scope tool returned null result.", "Transaction rolled back; nothing was changed in the model. Check Activity Log.");
                     }
 
                     if (!result.IsOk)
                     {
-                        if (tx.IsStarted) tx.RollBack();
-                        if (scope.IsActive) scope.Cancel();
-                        return result;
+                        if (!TryRollbackInnerAndCancelScope(tx, scope, scopeName, result.Message, result.Data, out ToolResult pendingErr))
+                            return pendingErr;
+
+                        return RevitFailureHelper.AppendConfirmedRollbackNote(result);
                     }
 
                     string commitStatus = tx.Commit();
-                    if (!string.Equals(commitStatus, "Committed", StringComparison.OrdinalIgnoreCase))
+                    if (!IsCommittedStatus(commitStatus))
                     {
-                        if (scope.IsActive) scope.Cancel();
+                        if (!TryConfirmCancelScope(scope, out string cancelStatus))
+                            return RevitFailureHelper.BuildRollbackPendingResult(scopeName, cancelStatus, $"Inner commit status: {commitStatus}");
+
                         return RevitFailureHelper.BuildCommitFailureResult(
                             scopeName,
                             commitStatus,
@@ -383,13 +572,13 @@ namespace ZG.Mcp.Core
 
                 if (dryRun)
                 {
-                    if (scope.IsActive)
-                        scope.Cancel();
+                    if (!TryConfirmCancelScope(scope, out string cancelStatus))
+                        return RevitFailureHelper.BuildRollbackPendingResult(scopeName + " (dry run)", cancelStatus);
 
-                    Newtonsoft.Json.Linq.JObject dryData = result.Data as Newtonsoft.Json.Linq.JObject
+                    JObject dryData = result.Data as JObject
                         ?? (result.Data == null
-                            ? new Newtonsoft.Json.Linq.JObject()
-                            : new Newtonsoft.Json.Linq.JObject { ["result"] = result.Data });
+                            ? new JObject()
+                            : new JObject { ["result"] = result.Data });
                     dryData["document"] = host.DocumentTitle;
                     dryData["dryRun"] = true;
                     return ToolResult.Ok("[DRY RUN] " + result.Summary, dryData, mergedWarnings);
@@ -399,25 +588,36 @@ namespace ZG.Mcp.Core
                 {
                     string scopeCommitStatus = scope.Commit();
                     bool scopeHasErrors = scope.CapturedErrors != null && scope.CapturedErrors.Count > 0;
-                    if (!string.Equals(scopeCommitStatus, "Committed", StringComparison.OrdinalIgnoreCase) || scopeHasErrors)
+                    if (!IsCommittedStatus(scopeCommitStatus) || scopeHasErrors)
                     {
-                        if (scope.IsActive)
+                        if (string.Equals(scopeCommitStatus, "Pending", StringComparison.OrdinalIgnoreCase))
                         {
-                            try { scope.Cancel(); } catch { }
+                            TryConfirmCancelScope(scope, out _);
+                            return RevitFailureHelper.BuildCommitFailureResult(
+                                scopeName,
+                                "Pending",
+                                scope.CapturedErrors,
+                                scope.CapturedWarnings);
                         }
+
+                        if (!TryConfirmCancelScope(scope, out string cancelStatus))
+                            return RevitFailureHelper.BuildRollbackPendingResult(scopeName, cancelStatus, $"Scope commit status: {scopeCommitStatus}");
+
+                        string effectiveStatus = IsRolledBackStatus(scopeCommitStatus) || (scopeHasErrors && IsCommittedStatus(scopeCommitStatus))
+                            ? "RolledBack"
+                            : scopeCommitStatus;
                         return RevitFailureHelper.BuildCommitFailureResult(
                             scopeName,
-                            scopeHasErrors ? "RolledBack" : scopeCommitStatus,
+                            effectiveStatus,
                             scope.CapturedErrors,
                             scope.CapturedWarnings);
                     }
                 }
                 catch (Exception ex)
                 {
-                    if (scope.IsActive)
-                    {
-                        try { scope.Cancel(); } catch { }
-                    }
+                    if (!TryConfirmCancelScope(scope, out string cancelStatus))
+                        return RevitFailureHelper.BuildRollbackPendingResult(scopeName, cancelStatus, ex.Message);
+
                     if (scope.CapturedErrors != null && scope.CapturedErrors.Count > 0)
                     {
                         return RevitFailureHelper.BuildCommitFailureResult(
@@ -426,7 +626,7 @@ namespace ZG.Mcp.Core
                             scope.CapturedErrors,
                             scope.CapturedWarnings);
                     }
-                    return ToolResult.Error("REVIT_FAILURE", $"Revit failed to commit '{scopeName}': {ex.Message}", "Nothing was changed in the model. Resolve the error and retry.");
+                    return ToolResult.Error("REVIT_FAILURE", $"Revit failed to commit '{scopeName}': {ex.Message}", "Edit scope cancelled; nothing was changed in the model. Resolve the error and retry.");
                 }
 
                 if (scope.CapturedWarnings != null)
@@ -436,10 +636,10 @@ namespace ZG.Mcp.Core
                 }
             }
 
-            Newtonsoft.Json.Linq.JObject dataObj = result.Data as Newtonsoft.Json.Linq.JObject
+            JObject dataObj = result.Data as JObject
                 ?? (result.Data == null
-                    ? new Newtonsoft.Json.Linq.JObject()
-                    : new Newtonsoft.Json.Linq.JObject { ["result"] = result.Data });
+                    ? new JObject()
+                    : new JObject { ["result"] = result.Data });
             dataObj["document"] = host.DocumentTitle;
             return ToolResult.Ok(result.Summary, dataObj, mergedWarnings);
         }
@@ -459,7 +659,7 @@ namespace ZG.Mcp.Core
                 try
                 {
                     string startStatus = tx.Start();
-                    if (!string.Equals(startStatus, "Started", StringComparison.OrdinalIgnoreCase))
+                    if (!IsStartedStatus(startStatus))
                     {
                         return ToolResult.Error(
                             "TRANSACTION_FAILED",
@@ -472,29 +672,33 @@ namespace ZG.Mcp.Core
                 }
                 catch (Exception ex)
                 {
-                    if (tx.IsStarted)
+                    if (tx.IsStarted && !TryConfirmRollBack(tx, out string rbStatus))
                     {
-                        try { tx.RollBack(); } catch { }
+                        return RevitFailureHelper.BuildRollbackPendingResult(transactionName, rbStatus, ex.Message);
                     }
-                    return ToolResult.Error("TOOL_ERROR", ex.Message, "Check arguments and Revit model state.");
+                    return ToolResult.Error("TOOL_ERROR", ex.Message, "Transaction rolled back; nothing was changed in the model. Check arguments and Revit model state.");
                 }
 
                 if (result == null)
                 {
-                    if (tx.IsStarted)
-                        tx.RollBack();
-                    return ToolResult.Error("TOOL_ERROR", "Write tool returned null result.", "Check Activity Log.");
+                    if (tx.IsStarted && !TryConfirmRollBack(tx, out string rbStatus))
+                    {
+                        return RevitFailureHelper.BuildRollbackPendingResult(transactionName, rbStatus, "Write tool returned null result.");
+                    }
+                    return ToolResult.Error("TOOL_ERROR", "Write tool returned null result.", "Transaction rolled back; nothing was changed in the model. Check Activity Log.");
                 }
 
                 if (!result.IsOk)
                 {
-                    if (tx.IsStarted)
-                        tx.RollBack();
-                    return result;
+                    if (tx.IsStarted && !TryConfirmRollBack(tx, out string rbStatus))
+                    {
+                        return RevitFailureHelper.BuildRollbackPendingResult(transactionName, rbStatus, result.Message, result.Data);
+                    }
+                    return RevitFailureHelper.AppendConfirmedRollbackNote(result);
                 }
 
                 string commitStatus = tx.Commit();
-                if (!string.Equals(commitStatus, "Committed", StringComparison.OrdinalIgnoreCase))
+                if (!IsCommittedStatus(commitStatus))
                 {
                     return RevitFailureHelper.BuildCommitFailureResult(
                         transactionName,
@@ -519,10 +723,10 @@ namespace ZG.Mcp.Core
                 }
             }
 
-            Newtonsoft.Json.Linq.JObject dataObj = result.Data as Newtonsoft.Json.Linq.JObject
+            JObject dataObj = result.Data as JObject
                 ?? (result.Data == null
-                    ? new Newtonsoft.Json.Linq.JObject()
-                    : new Newtonsoft.Json.Linq.JObject { ["result"] = result.Data });
+                    ? new JObject()
+                    : new JObject { ["result"] = result.Data });
             dataObj["document"] = host.DocumentTitle;
 
             if (dryRun)

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Numerics;
 using Newtonsoft.Json.Linq;
 
 namespace ZG.Mcp.Core
@@ -59,7 +60,44 @@ namespace ZG.Mcp.Core
                     continue;
 
                 bool hasCanonical = args.TryGetValue(canonical, StringComparison.Ordinal, out JToken canonicalVal);
-                if (hasCanonical)
+                bool aliasIsNull = aliasVal == null || aliasVal.Type == JTokenType.Null;
+                bool canonicalIsNull = !hasCanonical || canonicalVal == null || canonicalVal.Type == JTokenType.Null;
+
+                // null in either spelling means "not given".
+                if (aliasIsNull)
+                {
+                    args.Remove(alias);
+                    continue;
+                }
+
+                if (canonicalIsNull)
+                {
+                    args.Remove(alias);
+                    args[canonical] = aliasVal;
+                    continue;
+                }
+
+                // Both spellings are non-null: validate both first against the schema, then compare exact normalized values.
+                if (schemaProps[canonical] is JObject propSchema)
+                {
+                    if (!ValidateValue(canonicalVal, propSchema, canonical, out JToken normCanonical, out error))
+                        return false;
+                    if (!ValidateValue(aliasVal, propSchema, alias, out JToken normAlias, out error))
+                        return false;
+
+                    if (!AreEquivalentJsonValues(normAlias, normCanonical))
+                    {
+                        error = ToolResult.Error(
+                            "INVALID_PARAMS",
+                            $"Conflicting values passed for alias '{alias}' and '{canonical}'.",
+                            $"Pass only '{canonical}' (or pass identical values if both are present).");
+                        return false;
+                    }
+
+                    args.Remove(alias);
+                    args[canonical] = normCanonical;
+                }
+                else
                 {
                     if (!AreEquivalentJsonValues(aliasVal, canonicalVal))
                     {
@@ -70,14 +108,6 @@ namespace ZG.Mcp.Core
                         return false;
                     }
                     args.Remove(alias);
-                }
-                else
-                {
-                    args.Remove(alias);
-                    if (aliasVal != null && aliasVal.Type != JTokenType.Null)
-                    {
-                        args[canonical] = aliasVal;
-                    }
                 }
             }
 
@@ -314,6 +344,87 @@ namespace ZG.Mcp.Core
             return types;
         }
 
+        public static bool TryExtractExactInt64(JToken token, out long value)
+        {
+            value = 0;
+            if (token == null) return false;
+
+            if (token.Type == JTokenType.Integer)
+            {
+                object raw = (token as JValue)?.Value;
+                if (raw is long lv)
+                {
+                    value = lv;
+                    return true;
+                }
+                if (raw is int iv)
+                {
+                    value = iv;
+                    return true;
+                }
+                if (raw is BigInteger bi)
+                {
+                    if (bi < long.MinValue || bi > long.MaxValue)
+                        return false;
+                    value = (long)bi;
+                    return true;
+                }
+                if (raw is ulong ulv)
+                {
+                    if (ulv > (ulong)long.MaxValue)
+                        return false;
+                    value = (long)ulv;
+                    return true;
+                }
+                try
+                {
+                    value = token.Value<long>();
+                    return true;
+                }
+                catch
+                {
+                    return false;
+                }
+            }
+
+            if (token.Type == JTokenType.Float)
+            {
+                object raw = (token as JValue)?.Value;
+                if (raw is decimal dec)
+                {
+                    if (decimal.Truncate(dec) != dec)
+                        return false;
+                    if (dec < long.MinValue || dec > long.MaxValue)
+                        return false;
+                    value = (long)dec;
+                    return true;
+                }
+
+                double d;
+                try
+                {
+                    d = token.Value<double>();
+                }
+                catch
+                {
+                    return false;
+                }
+
+                // Exact IEEE-754 double bounds for Int64: -2^63 is exact, +2^63 (9223372036854775808.0) overflows long.MaxValue.
+                const double MinLongAsDouble = -9223372036854775808.0;
+                const double MaxLongExclusiveAsDouble = 9223372036854775808.0;
+                if (double.IsNaN(d) || double.IsInfinity(d) || Math.Truncate(d) != d)
+                    return false;
+                if (d < MinLongAsDouble || d >= MaxLongExclusiveAsDouble)
+                    return false;
+
+                value = (long)d;
+                return true;
+            }
+
+            return false;
+        }
+
         private static bool TryMatchAndNormalizeType(JToken token, List<string> allowedTypes, out JToken normalized)
         {
             normalized = token;
@@ -331,28 +442,42 @@ namespace ZG.Mcp.Core
                         break;
 
                     case "number":
-                        if (token.Type == JTokenType.Integer) return true;
+                        if (token.Type == JTokenType.Integer)
+                        {
+                            try
+                            {
+                                double d = token.Value<double>();
+                                if (!double.IsNaN(d) && !double.IsInfinity(d))
+                                    return true;
+                            }
+                            catch
+                            {
+                                return false;
+                            }
+                        }
                         if (token.Type == JTokenType.Float)
                         {
-                            double d = token.Value<double>();
-                            if (!double.IsNaN(d) && !double.IsInfinity(d))
+                            object raw = (token as JValue)?.Value;
+                            if (raw is decimal)
                                 return true;
+                            try
+                            {
+                                double d = token.Value<double>();
+                                if (!double.IsNaN(d) && !double.IsInfinity(d))
+                                    return true;
+                            }
+                            catch
+                            {
+                                return false;
+                            }
                         }
                         break;
 
                     case "integer":
-                        if (token.Type == JTokenType.Integer) return true;
-                        if (token.Type == JTokenType.Float)
+                        if (TryExtractExactInt64(token, out long exactInt))
                         {
-                            double d = token.Value<double>();
-                            if (!double.IsNaN(d) && !double.IsInfinity(d) &&
-                                Math.Truncate(d) == d &&
-                                d >= long.MinValue && d <= long.MaxValue)
-                            {
-                                // Whole-number float like 5.0 is accepted and normalized to integer.
-                                normalized = new JValue(Convert.ToInt64(d));
-                                return true;
-                            }
+                            normalized = new JValue(exactInt);
+                            return true;
                         }
                         break;
 
@@ -378,9 +503,19 @@ namespace ZG.Mcp.Core
             if ((a.Type == JTokenType.Integer || a.Type == JTokenType.Float) &&
                 (b.Type == JTokenType.Integer || b.Type == JTokenType.Float))
             {
+                bool aIsInt = TryExtractExactInt64(a, out long ai);
+                bool bIsInt = TryExtractExactInt64(b, out long bi);
+                if (aIsInt && bIsInt)
+                    return ai == bi;
+                if (aIsInt || bIsInt)
+                    return false;
+
+                if (TryExtractExactDecimal(a, out decimal ad) && TryExtractExactDecimal(b, out decimal bd))
+                    return ad == bd;
+
                 try
                 {
-                    return Math.Abs(a.Value<double>() - b.Value<double>()) < 1e-9;
+                    return a.Value<double>().Equals(b.Value<double>());
                 }
                 catch
                 {
@@ -399,7 +534,52 @@ namespace ZG.Mcp.Core
                 return true;
             }
 
+            if (a is JObject objA && b is JObject objB)
+            {
+                if (objA.Count != objB.Count) return false;
+                foreach (JProperty prop in objA.Properties())
+                {
+                    if (!objB.TryGetValue(prop.Name, StringComparison.Ordinal, out JToken otherVal))
+                        return false;
+                    if (!AreEquivalentJsonValues(prop.Value, otherVal))
+                        return false;
+                }
+                return true;
+            }
+
             return JToken.DeepEquals(a, b);
+        }
+
+        private static bool TryExtractExactDecimal(JToken token, out decimal value)
+        {
+            value = 0m;
+            if (token == null) return false;
+            object raw = (token as JValue)?.Value;
+            if (raw is decimal dec) { value = dec; return true; }
+            if (raw is long lv) { value = lv; return true; }
+            if (raw is int iv) { value = iv; return true; }
+            if (raw is BigInteger bi)
+            {
+                if (bi < new BigInteger(decimal.MinValue) || bi > new BigInteger(decimal.MaxValue))
+                    return false;
+                value = (decimal)bi;
+                return true;
+            }
+            if (raw is double d)
+            {
+                if (double.IsNaN(d) || double.IsInfinity(d))
+                    return false;
+                try
+                {
+                    value = Convert.ToDecimal(d);
+                    return true;
+                }
+                catch
+                {
+                    return false;
+                }
+            }
+            return false;
         }
 
         private static string DescribeTokenType(JToken token)

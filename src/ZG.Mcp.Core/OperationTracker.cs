@@ -265,9 +265,28 @@ namespace ZG.Mcp.Core
 
             _queue.Enqueue(item);
 
-            bool accepted = signalWorker == null || signalWorker();
+            bool accepted;
+            Exception signalException = null;
+            try
+            {
+                accepted = signalWorker == null || signalWorker();
+            }
+            catch (Exception ex)
+            {
+                accepted = false;
+                signalException = ex;
+            }
+
             if (!accepted && item.State.TryCancel())
             {
+                if (signalException != null)
+                {
+                    return ToolResult.Error(
+                        "REVIT_BUSY",
+                        $"Revit failed to accept the external event request ({signalException.Message}); nothing was executed.",
+                        "Nothing was executed; safe to retry once Revit finishes its current task or dialog.");
+                }
+
                 return ToolResult.Error(
                     "REVIT_BUSY",
                     "Revit denied the external event request; nothing was executed.",

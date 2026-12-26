@@ -1,5 +1,6 @@
 using System;
 using System.Diagnostics;
+using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -8,6 +9,74 @@ using Newtonsoft.Json.Linq;
 
 namespace ZG.Mcp.Core
 {
+    /// <summary>
+    /// Wire-safe JSON parsing with DateParseHandling.None (preserving ISO timestamp strings) and
+    /// exact decimal float parsing (avoiding double rounding surprises on large integer-like floats).
+    /// </summary>
+    public static class SafeJson
+    {
+        public static JsonSerializerSettings CreateSerializerSettings() => new JsonSerializerSettings
+        {
+            DateParseHandling = DateParseHandling.None,
+            FloatParseHandling = FloatParseHandling.Decimal
+        };
+
+        public static JToken ParseToken(string json)
+        {
+            if (json == null) throw new ArgumentNullException(nameof(json));
+            try
+            {
+                return ParseTokenCore(json, FloatParseHandling.Decimal);
+            }
+            catch (JsonReaderException ex) when (IsDecimalOverflowError(ex))
+            {
+                // Preserve DateParseHandling.None even if a float exceeds decimal's ~7.9e28 range.
+                return ParseTokenCore(json, FloatParseHandling.Double);
+            }
+        }
+
+        public static JObject ParseObject(string json)
+        {
+            JToken token = ParseToken(json);
+            if (token is JObject obj)
+                return obj;
+            throw new JsonReaderException($"Error reading JObject from JsonReader. Current JsonReader item is not an object: {token.Type}.");
+        }
+
+        public static T DeserializeObject<T>(string json)
+        {
+            return JsonConvert.DeserializeObject<T>(json, CreateSerializerSettings());
+        }
+
+        private static JToken ParseTokenCore(string json, FloatParseHandling floatHandling)
+        {
+            using (var sr = new StringReader(json))
+            using (var reader = new JsonTextReader(sr)
+            {
+                DateParseHandling = DateParseHandling.None,
+                FloatParseHandling = floatHandling
+            })
+            {
+                JToken token = JToken.ReadFrom(reader);
+                while (reader.Read())
+                {
+                    if (reader.TokenType != JsonToken.Comment)
+                    {
+                        throw new JsonReaderException($"Additional text encountered after finished reading JSON content: {reader.Value}.");
+                    }
+                }
+                return token;
+            }
+        }
+
+        private static bool IsDecimalOverflowError(JsonReaderException ex)
+        {
+            return ex != null &&
+                   !string.IsNullOrEmpty(ex.Message) &&
+                   ex.Message.IndexOf("valid decimal", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+    }
+
     public sealed class McpServerOptions
     {
         public string ServerName { get; set; } = "zg-mcp";
@@ -64,7 +133,7 @@ namespace ZG.Mcp.Core
             JToken parsed;
             try
             {
-                parsed = JToken.Parse(rawJson);
+                parsed = SafeJson.ParseToken(rawJson);
             }
             catch (JsonException ex)
             {
@@ -248,27 +317,43 @@ namespace ZG.Mcp.Core
                         $"Tool '{tool.Name}' requires '{PermissionProfiles.ToDisplayName(tool.RequiredPermission)}' permission, but Revit is set to '{PermissionProfiles.ToDisplayName(activeProfile)}'.",
                         $"In Revit, open Add-Ins tab -> ZG MCP -> Permission Profile and switch to '{PermissionProfiles.ToDisplayName(tool.RequiredPermission)}' or higher, then retry.");
                 }
-                else if (!ToolArgumentValidator.ValidateAndNormalize(arguments, tool.InputSchema, out JObject normalizedArgs, out ToolResult validationErr))
-                {
-                    result = validationErr;
-                }
                 else
                 {
-                    var ctx = new ToolExecutionContext
-                    {
-                        ClientName = effectiveClient,
-                        ActivePermission = activeProfile,
-                        CancellationToken = cancellationToken
-                    };
-
+                    bool validArgs;
+                    JObject normalizedArgs = null;
+                    ToolResult validationErr = null;
                     try
                     {
-                        result = await tool.Handler(normalizedArgs, ctx).ConfigureAwait(false)
-                            ?? ToolResult.Error("TOOL_ERROR", "Tool returned null result.", "Check the Revit Activity Log.");
+                        validArgs = ToolArgumentValidator.ValidateAndNormalize(arguments, tool.InputSchema, out normalizedArgs, out validationErr);
                     }
                     catch (Exception ex)
                     {
-                        result = ToolResult.Error("TOOL_ERROR", ex.Message, "Check tool arguments or the Revit Activity Log.");
+                        validArgs = false;
+                        validationErr = ToolResult.Error("INVALID_PARAMS", $"Argument validation failed: {ex.Message}", "Check tool arguments against the tool schema.");
+                    }
+
+                    if (!validArgs)
+                    {
+                        result = validationErr ?? ToolResult.Error("INVALID_PARAMS", "Invalid tool arguments.", "Check tool arguments against the tool schema.");
+                    }
+                    else
+                    {
+                        var ctx = new ToolExecutionContext
+                        {
+                            ClientName = effectiveClient,
+                            ActivePermission = activeProfile,
+                            CancellationToken = cancellationToken
+                        };
+
+                        try
+                        {
+                            result = await tool.Handler(normalizedArgs, ctx).ConfigureAwait(false)
+                                ?? ToolResult.Error("TOOL_ERROR", "Tool returned null result.", "Check the Revit Activity Log.");
+                        }
+                        catch (Exception ex)
+                        {
+                            result = ToolResult.Error("TOOL_ERROR", ex.Message, "Check tool arguments or the Revit Activity Log.");
+                        }
                     }
                 }
             }

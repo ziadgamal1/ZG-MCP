@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Text;
 using Newtonsoft.Json;
+using ZG.Mcp.Core;
 
 namespace ZG.Mcp.Revit.Settings
 {
@@ -29,7 +30,7 @@ namespace ZG.Mcp.Revit.Settings
                     return new UserSettings();
 
                 string json = File.ReadAllText(path, Encoding.UTF8);
-                var loaded = JsonConvert.DeserializeObject<UserSettings>(json) ?? new UserSettings();
+                var loaded = SafeJson.DeserializeObject<UserSettings>(json) ?? new UserSettings();
                 if (loaded.FamilyFolders == null) loaded.FamilyFolders = new List<string>();
                 return loaded;
             }

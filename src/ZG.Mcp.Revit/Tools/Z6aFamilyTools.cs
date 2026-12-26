@@ -606,14 +606,19 @@ namespace ZG.Mcp.Revit.Tools
             string famFilter = args?["familyName"]?.Value<string>()?.Trim();
 
             // Collect every used type id across ALL elements in the document (tags, annotations,
-            // detail items, nested sub-components, and ElementType references), not just FamilyInstance.
-            var usedTypeIds = new HashSet<long>();
+            // detail items, nested sub-components, instance ElementId parameters, and ElementType references).
+            var instanceTypeIds = new List<long>();
+            var instanceSubComponentTypeIds = new List<long>();
+            var instanceParamElementIds = new List<long>();
+            var typeParamElementIds = new List<long>();
+            var routingPartIds = new List<long>();
+
             foreach (Element el in new FilteredElementCollector(doc).WhereElementIsNotElementType())
             {
                 if (el == null) continue;
                 ElementId tid = el.GetTypeId();
                 if (RevitCompat.IsValidId(tid))
-                    usedTypeIds.Add(RevitCompat.GetIdValue(tid));
+                    instanceTypeIds.Add(RevitCompat.GetIdValue(tid));
 
                 if (el is FamilyInstance fi)
                 {
@@ -621,8 +626,23 @@ namespace ZG.Mcp.Revit.Tools
                     {
                         Element sub = doc.GetElement(subId);
                         if (sub != null && RevitCompat.IsValidId(sub.GetTypeId()))
-                            usedTypeIds.Add(RevitCompat.GetIdValue(sub.GetTypeId()));
+                            instanceSubComponentTypeIds.Add(RevitCompat.GetIdValue(sub.GetTypeId()));
                     }
+                }
+
+                try
+                {
+                    foreach (Parameter p in el.Parameters)
+                    {
+                        if (p == null || p.StorageType != StorageType.ElementId) continue;
+                        ElementId refId = p.AsElementId();
+                        if (RevitCompat.IsValidId(refId))
+                            instanceParamElementIds.Add(RevitCompat.GetIdValue(refId));
+                    }
+                }
+                catch
+                {
+                    // Skip elements whose parameter collection is not accessible.
                 }
             }
 
@@ -634,7 +654,7 @@ namespace ZG.Mcp.Revit.Tools
                     if (p == null || p.StorageType != StorageType.ElementId) continue;
                     ElementId refId = p.AsElementId();
                     if (RevitCompat.IsValidId(refId))
-                        usedTypeIds.Add(RevitCompat.GetIdValue(refId));
+                        typeParamElementIds.Add(RevitCompat.GetIdValue(refId));
                 }
 
                 if (et is MEPCurveType mct && mct.RoutingPreferenceManager != null)
@@ -648,11 +668,18 @@ namespace ZG.Mcp.Revit.Tools
                         {
                             RoutingPreferenceRule rule = mct.RoutingPreferenceManager.GetRule(grp, i);
                             if (rule != null && RevitCompat.IsValidId(rule.MEPPartId))
-                                usedTypeIds.Add(RevitCompat.GetIdValue(rule.MEPPartId));
+                                routingPartIds.Add(RevitCompat.GetIdValue(rule.MEPPartId));
                         }
                     }
                 }
             }
+
+            HashSet<long> usedTypeIds = PurgeSafetyHelper.CollectUsedTypeIds(
+                instanceTypeIds,
+                instanceSubComponentTypeIds,
+                instanceParamElementIds,
+                typeParamElementIds,
+                routingPartIds);
 
             var unused = new List<FamilySymbol>();
             foreach (FamilySymbol sym in new FilteredElementCollector(doc).OfClass(typeof(FamilySymbol)).Cast<FamilySymbol>())
