@@ -103,10 +103,10 @@ ZG MCP **never** pretends to talk to Revit when Revit is closed.
 Build or download `ZG-MCP-Setup-<version>.exe` (built into `deploy/installer/output/`):
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\deploy\build-installer.ps1 -Version 1.1.0
+powershell -NoProfile -ExecutionPolicy Bypass -File .\deploy\build-installer.ps1 -Version 1.3.0
 ```
 
-Run `ZG-MCP-Setup-1.1.0.exe` (with Revit closed):
+Run `ZG-MCP-Setup-1.3.0.exe` (with Revit closed):
 - Displays the MIT license.
 - Pre-ticks every Revit year (2022–2027) detected in `%APPDATA%\Autodesk\Revit\Addins\<year>`.
 - Optional final page pre-ticks detected AI apps (Claude Desktop, Claude Code, Antigravity, Gemini CLI, Cursor, Windsurf, VS Code, OpenAI Codex, Hermes) to connect `zg-revit` automatically with backups.

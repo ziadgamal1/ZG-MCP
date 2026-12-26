@@ -625,6 +625,43 @@ namespace ZG.Mcp.Revit.Tools
             return null;
         }
 
+        /// <summary>
+        /// Advice for a failed tee: names types of the same kind and shape whose routing preferences do have a junction part.
+        /// </summary>
+        public static string BuildNoTeeFix(Document doc, MEPCurve header, string defaultFix)
+        {
+            if (!(header is Pipe) && !(header is Duct)) return defaultFix;
+            var headerType = doc.GetElement(header.GetTypeId()) as MEPCurveType;
+            if (headerType == null || HasJunctionRule(headerType)) return defaultFix;
+
+            List<string> names = new FilteredElementCollector(doc)
+                .OfClass(headerType.GetType())
+                .Cast<MEPCurveType>()
+                .Where(t => t.Shape == headerType.Shape && HasJunctionRule(t))
+                .Select(RevitModellingHelpers.FormatTypeLabel)
+                .Take(5)
+                .ToList();
+
+            string cause = $"Type '{RevitModellingHelpers.FormatTypeLabel(headerType)}' has no tee in its Routing Preferences.";
+            return names.Count > 0
+                ? $"{cause} Change the header to a type that has one (change_type), e.g. {string.Join(", ", names)}, or add a tee to its Routing Preferences."
+                : $"{cause} Load a tee family and add it to the type's Routing Preferences (Junctions).";
+        }
+
+        private static bool HasJunctionRule(MEPCurveType type)
+        {
+            RoutingPreferenceManager rpm = type?.RoutingPreferenceManager;
+            if (rpm == null) return false;
+            int count = rpm.GetNumberOfRules(RoutingPreferenceRuleGroupType.Junctions);
+            for (int i = 0; i < count; i++)
+            {
+                RoutingPreferenceRule rule = rpm.GetRule(RoutingPreferenceRuleGroupType.Junctions, i);
+                if (rule != null && RevitCompat.IsValidId(rule.MEPPartId) && type.Document.GetElement(rule.MEPPartId) != null)
+                    return true;
+            }
+            return false;
+        }
+
         public static string BuildNoFittingFix(Document doc, MEPCurve curve, string defaultFix, MepSizeSpec size = null)
         {
             MepSizeSpec effectiveSize = size ?? ExtractSizeFromCurve(curve);

@@ -529,11 +529,11 @@ namespace ZG.Mcp.Revit.Tools
                     }
                     catch (Exception ex)
                     {
-                        return ToolResult.Error("NO_FITTING", $"Failed to create tee fitting: {ex.Message}", "Check Tee routing preferences for the header type and size.");
+                        return ToolResult.Error("NO_FITTING", $"Failed to create tee fitting: {ex.Message}", MepHelpers.BuildNoTeeFix(doc, header, "Check Tee routing preferences for the header type and size."));
                     }
 
                     if (fitting == null)
-                        return ToolResult.Error("NO_FITTING", "Revit returned null from NewTeeFitting.", "Check Tee routing preferences.");
+                        return ToolResult.Error("NO_FITTING", "Revit returned null from NewTeeFitting.", MepHelpers.BuildNoTeeFix(doc, header, "Check Tee routing preferences."));
 
                     long teeIdVal = RevitCompat.GetIdValue(fitting.Id);
                     long header2IdVal = RevitCompat.GetIdValue(secondHeaderId);

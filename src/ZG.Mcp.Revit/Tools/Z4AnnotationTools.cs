@@ -173,7 +173,8 @@ namespace ZG.Mcp.Revit.Tools
             FamilySymbol tagSymbol = null;
             if (!string.IsNullOrEmpty(tagTypeName) && !tagTypeName.Equals("default", StringComparison.OrdinalIgnoreCase))
             {
-                tagSymbol = RevitModellingHelpers.ResolveElementType<RoomTagType>(doc, null, tagTypeName, null, out ToolResult symErr);
+                tagSymbol = RevitModellingHelpers.ResolveElementType<FamilySymbol>(
+                    doc, null, tagTypeName, BuiltInCategory.OST_RoomTags, out ToolResult symErr); // OfClass rejects RoomTagType: it is not a native class.
                 if (tagSymbol == null) return symErr;
             }
 
