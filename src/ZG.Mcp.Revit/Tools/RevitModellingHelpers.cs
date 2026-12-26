@@ -128,55 +128,32 @@ namespace ZG.Mcp.Revit.Tools
             if (categoryFilter.HasValue)
                 col.OfCategory(categoryFilter.Value);
 
-            var candidates = col.Cast<T>()
-                .Where(t => t != null && (predicate == null || predicate(t)))
-                .ToList();
-
-            if (typeId.HasValue)
+            var byId = new Dictionary<long, T>();
+            var candidates = new List<NamedTypeCandidate>();
+            foreach (T t in col.Cast<T>())
             {
-                T byId = doc.GetElement(RevitCompat.CreateElementId(typeId.Value)) as T;
-                if (byId != null && (predicate == null || predicate(byId)))
-                    return byId;
-
-                List<string> top = candidates.Take(5).Select(FormatTypeLabel).ToList();
-                error = ToolResult.Error(
-                    "TYPE_NOT_FOUND",
-                    $"Type id {typeId.Value} not found for {typeof(T).Name}.",
-                    $"Available types: {(top.Count > 0 ? string.Join(", ", top) : "(none loaded)")}.");
-                return null;
+                if (t == null || (predicate != null && !predicate(t)))
+                    continue;
+                long id = RevitCompat.GetIdValue(t.Id);
+                if (!byId.ContainsKey(id))
+                {
+                    byId[id] = t;
+                    candidates.Add(new NamedTypeCandidate(id, t.FamilyName, t.Name));
+                }
             }
 
-            if (string.IsNullOrWhiteSpace(typeName))
-            {
-                if (candidates.Count > 0)
-                    return candidates[0];
+            NamedTypeCandidate resolved = ElementTypeResolver.Resolve(
+                candidates,
+                typeId,
+                typeName,
+                typeof(T).Name,
+                doc.Title,
+                out error);
 
-                error = ToolResult.Error(
-                    "TYPE_NOT_FOUND",
-                    $"No {typeof(T).Name} loaded in '{doc.Title}'.",
-                    "Load a suitable family into the Revit model first.");
+            if (resolved == null)
                 return null;
-            }
 
-            string trimmed = typeName.Trim();
-            // 1. Exact "Family: Type"
-            T match = candidates.FirstOrDefault(t => FormatTypeLabel(t).Equals(trimmed, StringComparison.OrdinalIgnoreCase));
-            // 2. Exact Type Name
-            if (match == null)
-                match = candidates.FirstOrDefault(t => t.Name.Equals(trimmed, StringComparison.OrdinalIgnoreCase));
-            // 3. Family + space + Type fallback
-            if (match == null)
-                match = candidates.FirstOrDefault(t => $"{t.FamilyName} {t.Name}".Equals(trimmed, StringComparison.OrdinalIgnoreCase));
-
-            if (match != null) return match;
-
-            List<string> closest = ModellingMath.FindClosestNames(trimmed, candidates.Select(FormatTypeLabel), 5);
-            string suggest = closest.Count > 0 ? string.Join(", ", closest) : "(none loaded)";
-            error = ToolResult.Error(
-                "TYPE_NOT_FOUND",
-                $"Type '{trimmed}' not found.",
-                $"Closest existing types: {suggest}.");
-            return null;
+            return byId[resolved.Id];
         }
 
         public static string FormatTypeLabel(ElementType et)

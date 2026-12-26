@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using Autodesk.Revit.DB;
-using Newtonsoft.Json.Linq;
 using ZG.Mcp.Core;
 using ZG.Mcp.Revit.Compat;
 
@@ -12,6 +11,8 @@ namespace ZG.Mcp.Revit.Tools
     /// Runs Revit document writes inside a single named undo transaction, capturing Revit warnings
     /// and errors via IFailuresPreprocessor so Revit never freezes on a modal failure dialog.
     /// Dry runs execute and commit inside a rolled-back TransactionGroup so Revit runs full failure checks.
+    /// Delegates lifecycle edges (ownership before configuration, group start/rollback verification,
+    /// Commit Pending handling) to TransactionLifecycle in ZG.Mcp.Core.
     /// </summary>
     internal static class RevitTransactionHelper
     {
@@ -53,20 +54,67 @@ namespace ZG.Mcp.Revit.Tools
             }
         }
 
-        /// <summary>
-        /// Single shared entry point for creating and starting a Revit Transaction with non-modal
-        /// failure preprocessing. No other file in ZG.Mcp.Revit may construct a raw Transaction.
-        /// </summary>
-        private static Transaction StartConfiguredTransaction(Document doc, string transactionName, FailureCollector collector)
+        private sealed class RevitTransactionHandle : ITransactionHandle
         {
-            var tx = new Transaction(doc, transactionName);
-            tx.Start();
-            FailureHandlingOptions fho = tx.GetFailureHandlingOptions();
-            fho.SetFailuresPreprocessor(collector);
-            fho.SetForcedModalHandling(false);
-            fho.SetClearAfterRollback(true);
-            tx.SetFailureHandlingOptions(fho);
-            return tx;
+            private readonly Transaction _tx;
+            private readonly FailureCollector _collector = new FailureCollector();
+
+            /// <summary>
+            /// Single shared entry point for constructing a Revit Transaction.
+            /// No other file in ZG.Mcp.Revit may construct a raw Transaction.
+            /// </summary>
+            public RevitTransactionHandle(Document doc, string transactionName)
+            {
+                _tx = new Transaction(doc, transactionName);
+            }
+
+            public bool IsStarted => _tx.GetStatus() == TransactionStatus.Started;
+            public IReadOnlyList<CapturedFailure> CapturedErrors => _collector.Errors;
+            public IReadOnlyList<string> CapturedWarnings => _collector.Warnings;
+
+            public string Start() => _tx.Start().ToString();
+
+            public void ConfigureFailureHandling()
+            {
+                FailureHandlingOptions fho = _tx.GetFailureHandlingOptions();
+                fho.SetFailuresPreprocessor(_collector);
+                fho.SetForcedModalHandling(false);
+                fho.SetClearAfterRollback(true);
+                _tx.SetFailureHandlingOptions(fho);
+            }
+
+            public string Commit() => _tx.Commit().ToString();
+            public string RollBack() => _tx.RollBack().ToString();
+            public void Dispose() => _tx.Dispose();
+        }
+
+        private sealed class RevitTransactionGroupHandle : ITransactionGroupHandle
+        {
+            private readonly TransactionGroup _tg;
+
+            public RevitTransactionGroupHandle(Document doc, string groupName)
+            {
+                _tg = new TransactionGroup(doc, groupName);
+            }
+
+            public bool IsStarted => _tg.GetStatus() == TransactionStatus.Started;
+            public string Start() => _tg.Start().ToString();
+            public string RollBack() => _tg.RollBack().ToString();
+            public void Dispose() => _tg.Dispose();
+        }
+
+        private sealed class RevitTransactionHost : ITransactionHost
+        {
+            private readonly Document _doc;
+
+            public RevitTransactionHost(Document doc)
+            {
+                _doc = doc;
+            }
+
+            public string DocumentTitle => _doc.Title;
+            public ITransactionHandle CreateTransaction(string transactionName) => new RevitTransactionHandle(_doc, transactionName);
+            public ITransactionGroupHandle CreateTransactionGroup(string groupName) => new RevitTransactionGroupHandle(_doc, groupName);
         }
 
         /// <summary>
@@ -79,30 +127,7 @@ namespace ZG.Mcp.Revit.Tools
             Action<List<string>> action,
             List<string> warningsOut = null)
         {
-            var collector = new FailureCollector();
-            var localWarnings = warningsOut ?? new List<string>();
-
-            using (Transaction tx = StartConfiguredTransaction(doc, transactionName, collector))
-            {
-                try
-                {
-                    action(localWarnings);
-                }
-                finally
-                {
-                    if (tx.GetStatus() == TransactionStatus.Started)
-                        tx.RollBack();
-                }
-            }
-
-            if (warningsOut != null)
-            {
-                foreach (string w in collector.Warnings)
-                {
-                    if (!warningsOut.Contains(w))
-                        warningsOut.Add(w);
-                }
-            }
+            TransactionLifecycle.RunRolledBack(new RevitTransactionHost(doc), transactionName, action, warningsOut);
         }
 
         public static ToolResult RunWrite(
@@ -111,98 +136,7 @@ namespace ZG.Mcp.Revit.Tools
             bool dryRun,
             Func<List<string>, ToolResult> action)
         {
-            if (dryRun)
-            {
-                using (var tg = new TransactionGroup(doc, transactionName + " (dry run)"))
-                {
-                    tg.Start();
-                    try
-                    {
-                        return ExecuteWriteTransaction(doc, transactionName, dryRun: true, action);
-                    }
-                    finally
-                    {
-                        if (tg.GetStatus() == TransactionStatus.Started)
-                            tg.RollBack();
-                    }
-                }
-            }
-
-            return ExecuteWriteTransaction(doc, transactionName, dryRun: false, action);
-        }
-
-        private static ToolResult ExecuteWriteTransaction(
-            Document doc,
-            string transactionName,
-            bool dryRun,
-            Func<List<string>, ToolResult> action)
-        {
-            var collector = new FailureCollector();
-            var toolWarnings = new List<string>();
-            ToolResult result;
-
-            using (Transaction tx = StartConfiguredTransaction(doc, transactionName, collector))
-            {
-                try
-                {
-                    result = action(toolWarnings);
-                }
-                catch (Exception ex)
-                {
-                    if (tx.GetStatus() == TransactionStatus.Started)
-                        tx.RollBack();
-                    return ToolResult.Error("TOOL_ERROR", ex.Message, "Check arguments and Revit model state.");
-                }
-
-                if (result == null)
-                {
-                    if (tx.GetStatus() == TransactionStatus.Started)
-                        tx.RollBack();
-                    return ToolResult.Error("TOOL_ERROR", "Write tool returned null result.", "Check Activity Log.");
-                }
-
-                if (!result.IsOk)
-                {
-                    if (tx.GetStatus() == TransactionStatus.Started)
-                        tx.RollBack();
-                }
-                else
-                {
-                    TransactionStatus status = tx.Commit();
-                    if (status != TransactionStatus.Committed)
-                    {
-                        return RevitFailureHelper.BuildCommitFailureResult(
-                            transactionName,
-                            status.ToString(),
-                            collector.Errors,
-                            collector.Warnings);
-                    }
-                }
-            }
-
-            if (!result.IsOk)
-                return result;
-
-            var mergedWarnings = new List<string>(result.Warnings);
-            foreach (string w in toolWarnings)
-            {
-                if (!mergedWarnings.Contains(w)) mergedWarnings.Add(w);
-            }
-            foreach (string w in collector.Warnings)
-            {
-                if (!mergedWarnings.Contains(w)) mergedWarnings.Add(w);
-            }
-
-            JObject dataObj = result.Data as JObject ?? (result.Data == null ? new JObject() : new JObject { ["result"] = result.Data });
-            dataObj["document"] = doc.Title;
-
-            if (dryRun)
-            {
-                dataObj["dryRun"] = true;
-                return ToolResult.Ok("[DRY RUN] " + result.Summary, dataObj, mergedWarnings);
-            }
-
-            return ToolResult.Ok(result.Summary, dataObj, mergedWarnings);
+            return TransactionLifecycle.RunWrite(new RevitTransactionHost(doc), transactionName, dryRun, action);
         }
     }
 }

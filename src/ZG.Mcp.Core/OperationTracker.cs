@@ -1,6 +1,8 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Threading;
+using System.Threading.Tasks;
 using Newtonsoft.Json.Linq;
 
 namespace ZG.Mcp.Core
@@ -174,16 +176,26 @@ namespace ZG.Mcp.Core
                     });
             }
 
+            var doneData = new JObject
+            {
+                ["operationId"] = trimmed,
+                ["status"] = "done",
+                ["startedUtc"] = snapshot.StartedUtc.ToString("o"),
+                ["completedUtc"] = snapshot.CompletedUtc.Value.ToString("o"),
+                ["result"] = snapshot.Result.ToPayloadObject()
+            };
+
+            if (snapshot.Result.IsOk && snapshot.Result.Images != null && snapshot.Result.Images.Count > 0)
+            {
+                return ToolResult.OkWithImages(
+                    $"Operation '{trimmed}' finished.",
+                    doneData,
+                    snapshot.Result.Images);
+            }
+
             return ToolResult.Ok(
                 $"Operation '{trimmed}' finished.",
-                new JObject
-                {
-                    ["operationId"] = trimmed,
-                    ["status"] = "done",
-                    ["startedUtc"] = snapshot.StartedUtc.ToString("o"),
-                    ["completedUtc"] = snapshot.CompletedUtc.Value.ToString("o"),
-                    ["result"] = snapshot.Result.ToPayloadObject()
-                });
+                doneData);
         }
 
         public static ToolResult BuildQueuedTimeoutError(int timeoutSeconds)
@@ -201,6 +213,155 @@ namespace ZG.Mcp.Core
                 $"Operation '{operationId}' exceeded {timeoutSeconds} seconds, but Revit is still working on it; do NOT retry.",
                 $"Do NOT retry this call. Poll get_operation with operationId '{operationId}' for its final result.",
                 new JObject { ["operationId"] = operationId });
+        }
+    }
+
+    /// <summary>
+    /// Core single-consumer work queue dispatcher with atomic timeout/cancel arbitration and
+    /// late-completion operation tracking. Shared by RevitDispatcher and directly testable without Revit.
+    /// </summary>
+    public sealed class WorkQueueDispatcher<TContext>
+    {
+        private sealed class WorkItem
+        {
+            public string OperationId;
+            public Func<TContext, ToolResult> Action;
+            public TaskCompletionSource<ToolResult> Completion;
+            public WorkItemStateMachine State = new WorkItemStateMachine();
+            public readonly object TrackGate = new object();
+            public bool Tracked;
+            public bool HasFinishedResult;
+            public ToolResult FinishedResult;
+        }
+
+        private readonly ConcurrentQueue<WorkItem> _queue = new ConcurrentQueue<WorkItem>();
+        private readonly OperationTracker _operations;
+
+        public WorkQueueDispatcher(int maxCompleted = OperationTracker.DefaultMaxCompleted)
+        {
+            _operations = new OperationTracker(maxCompleted);
+        }
+
+        public ToolResult GetOperationStatus(string operationId)
+        {
+            return _operations.BuildGetOperationResult(operationId);
+        }
+
+        public async Task<ToolResult> EnqueueAndWaitAsync(
+            Func<TContext, ToolResult> work,
+            TimeSpan timeout,
+            CancellationToken cancellationToken,
+            Func<bool> signalWorker,
+            Action onTimeoutWhileRunningBeforeCheck = null)
+        {
+            if (work == null) throw new ArgumentNullException(nameof(work));
+
+            var item = new WorkItem
+            {
+                OperationId = OperationTracker.NewOperationId(),
+                Action = work,
+                Completion = new TaskCompletionSource<ToolResult>(TaskCreationOptions.RunContinuationsAsynchronously)
+            };
+
+            _queue.Enqueue(item);
+
+            bool accepted = signalWorker == null || signalWorker();
+            if (!accepted && item.State.TryCancel())
+            {
+                return ToolResult.Error(
+                    "REVIT_BUSY",
+                    "Revit denied the external event request; nothing was executed.",
+                    "Nothing was executed; Revit is in a modal dialog or editing mode. Finish it and retry.");
+            }
+
+            using (var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
+            {
+                Task delayTask = Task.Delay(timeout, timeoutCts.Token);
+                Task completed = await Task.WhenAny(item.Completion.Task, delayTask).ConfigureAwait(false);
+                if (completed == item.Completion.Task)
+                {
+                    timeoutCts.Cancel();
+                    return await item.Completion.Task.ConfigureAwait(false);
+                }
+
+                // Atomic compare-exchange decides whether the work never started (Cancelled) or is Running.
+                if (item.State.TryCancel())
+                {
+                    if (cancellationToken.IsCancellationRequested)
+                    {
+                        return ToolResult.Error(
+                            "CANCELLED",
+                            "Request was cancelled before Revit started it; nothing was executed.",
+                            "Nothing was executed; safe to retry.");
+                    }
+
+                    return OperationTracker.BuildQueuedTimeoutError((int)timeout.TotalSeconds);
+                }
+
+                onTimeoutWhileRunningBeforeCheck?.Invoke();
+
+                // Arbitrate atomically with Drain so completion before registration returns directly
+                // and completion after registration publishes synchronously into OperationTracker.
+                ToolResult finishedResult = null;
+                bool finishedBeforeRegistration = false;
+                lock (item.TrackGate)
+                {
+                    if (item.HasFinishedResult)
+                    {
+                        finishedBeforeRegistration = true;
+                        finishedResult = item.FinishedResult;
+                    }
+                    else
+                    {
+                        item.Tracked = true;
+                        _operations.RegisterRunning(item.OperationId);
+                    }
+                }
+
+                if (finishedBeforeRegistration)
+                {
+                    return finishedResult;
+                }
+
+                return OperationTracker.BuildStillRunningError(item.OperationId, (int)timeout.TotalSeconds);
+            }
+        }
+
+        public void Drain(TContext context, Func<Func<TContext, ToolResult>, TContext, ToolResult> invoke = null)
+        {
+            while (_queue.TryDequeue(out WorkItem item))
+            {
+                if (!item.State.TryStart())
+                    continue;
+
+                ToolResult result;
+                try
+                {
+                    result = invoke != null ? invoke(item.Action, context) : item.Action(context);
+                    if (result == null)
+                        result = ToolResult.Error("TOOL_ERROR", "Tool returned null.", "Check the Revit Activity Log.");
+                }
+                catch (Exception ex)
+                {
+                    result = ToolResult.Error("TOOL_ERROR", ex.Message, "Check tool arguments or the Revit Activity Log.");
+                }
+
+                bool publishToTracker;
+                lock (item.TrackGate)
+                {
+                    item.FinishedResult = result;
+                    item.HasFinishedResult = true;
+                    publishToTracker = item.Tracked;
+                }
+
+                if (publishToTracker)
+                {
+                    _operations.Complete(item.OperationId, result);
+                }
+
+                item.State.TryComplete();
+                item.Completion.TrySetResult(result);
+            }
         }
     }
 }

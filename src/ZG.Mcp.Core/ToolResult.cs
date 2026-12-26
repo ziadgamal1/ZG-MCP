@@ -68,13 +68,22 @@ namespace ZG.Mcp.Core
             string mimeType = "image/png",
             IEnumerable<string> warnings = null)
         {
+            return OkWithImages(summary, data, new[] { new ImageAttachment(base64Data, mimeType) }, warnings);
+        }
+
+        public static ToolResult OkWithImages(
+            string summary,
+            object data,
+            IEnumerable<ImageAttachment> images,
+            IEnumerable<string> warnings = null)
+        {
             JToken token = data == null
                 ? new JObject()
                 : (data as JToken ?? JToken.FromObject(data));
 
             var warnList = warnings != null ? new List<string>(warnings) : new List<string>();
-            var images = new List<ImageAttachment> { new ImageAttachment(base64Data, mimeType) };
-            return new ToolResult(true, summary ?? string.Empty, token, warnList, images, null, null, null);
+            var imgList = images != null ? new List<ImageAttachment>(images) : new List<ImageAttachment>();
+            return new ToolResult(true, summary ?? string.Empty, token, warnList, imgList, null, null, null);
         }
 
         public static ToolResult Error(string code, string message, string fix = null, object data = null)

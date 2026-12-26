@@ -59,6 +59,30 @@ namespace ZG.Mcp.Core
         public double TotalLengthMm => Legs.Sum(l => l.LengthMm);
     }
 
+    public readonly struct ElbowTakeoffEstimate
+    {
+        /// <summary>
+        /// Absolute geometric lower bound for centerline-to-end takeoff: 0.5 * minCrossSection * tan(angle / 2).
+        /// Any leg shorter than the sum of HardMinMm at its ends physically overlaps inside the bends.
+        /// </summary>
+        public double HardMinMm { get; }
+
+        /// <summary>
+        /// Nominal centerline-to-end takeoff estimate: 1.0 * inPlaneCrossSection * tan(angle / 2).
+        /// Actual Revit elbow families vary (mitered, short-radius 1.0D, long-radius 1.5D), so lengths
+        /// between HardMinMm and NominalMm are uncertain and should warn rather than refuse.
+        /// </summary>
+        public double NominalMm { get; }
+
+        public bool IsUncertain => NominalMm > HardMinMm + 1e-6;
+
+        public ElbowTakeoffEstimate(double hardMinMm, double nominalMm)
+        {
+            HardMinMm = Math.Max(0.0, hardMinMm);
+            NominalMm = Math.Max(HardMinMm, nominalMm);
+        }
+    }
+
     public sealed class OrthogonalRoutePlan
     {
         public List<Vec3Mm> PointsMm { get; set; } = new List<Vec3Mm>();
@@ -67,6 +91,7 @@ namespace ZG.Mcp.Core
         public string Strategy { get; set; }
         public double StartGapMm { get; set; }
         public double EndGapMm { get; set; }
+        public List<string> Warnings { get; set; } = new List<string>();
     }
 
     public sealed class SupportSpacingRule
@@ -298,16 +323,23 @@ namespace ZG.Mcp.Core
             if (double.IsNaN(rawVal) || double.IsInfinity(rawVal) || rawVal <= 0.0)
                 return false;
 
-            valueMm = isInch ? Math.Round(rawVal * MmPerInch, 4) : rawVal;
+            double converted = isInch ? rawVal * MmPerInch : rawVal;
+            if (double.IsNaN(converted) || double.IsInfinity(converted) || converted <= 0.0)
+                return false;
+
+            valueMm = isInch ? Math.Round(converted, 4) : converted;
+            if (double.IsNaN(valueMm) || double.IsInfinity(valueMm) || valueMm <= 0.0)
+                return false;
+
             return true;
         }
 
         private static bool TryParseImperialFraction(string s, out double inches)
         {
             inches = 0.0;
-            // Supports "1/2", "1 1/2", "1-1/2"
+            // Supports whole-number fractions only: "1/2", "1 1/2", "1-1/2"
             string normalized = s.Trim();
-            double whole = 0.0;
+            long whole = 0;
             string fracPart = normalized;
 
             int sep = normalized.IndexOf(' ');
@@ -318,20 +350,26 @@ namespace ZG.Mcp.Core
             {
                 string wholeStr = normalized.Substring(0, sep).Trim();
                 fracPart = normalized.Substring(sep + 1).Trim();
-                if (!double.TryParse(wholeStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out whole) || whole < 0.0)
+                if (!long.TryParse(wholeStr, NumberStyles.None, CultureInfo.InvariantCulture, out whole) || whole < 0)
                     return false;
             }
 
             string[] parts = fracPart.Split('/');
             if (parts.Length != 2) return false;
 
-            if (!double.TryParse(parts[0].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out double num) ||
-                !double.TryParse(parts[1].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out double den))
+            string numStr = parts[0].Trim();
+            string denStr = parts[1].Trim();
+            if (!long.TryParse(numStr, NumberStyles.None, CultureInfo.InvariantCulture, out long num) ||
+                !long.TryParse(denStr, NumberStyles.None, CultureInfo.InvariantCulture, out long den))
                 return false;
 
-            if (num <= 0.0 || den <= 0.0) return false;
+            if (num <= 0 || den <= 0) return false;
 
-            inches = whole + (num / den);
+            double value = whole + ((double)num / den);
+            if (double.IsNaN(value) || double.IsInfinity(value) || value <= 0.0)
+                return false;
+
+            inches = value;
             return true;
         }
 
@@ -440,9 +478,81 @@ namespace ZG.Mcp.Core
         }
 
         /// <summary>
+        /// Estimates elbow centerline-to-end takeoff (mm) from MEP size and turn angle (deg).
+        /// Rule:
+        /// - Geometric lower bound (HardMinMm) = 0.5 * minCrossSection * tan(angle / 2), representing
+        ///   a zero-inner-throat mitered bend; any shorter leg physically overlaps inside the bend.
+        /// - Nominal estimate (NominalMm) = 1.0 * inPlaneCrossSection * tan(angle / 2), representing
+        ///   a typical 1.0D radius elbow. Because actual loaded Revit families vary, lengths between
+        ///   HardMinMm and NominalMm produce a warning and let Revit decide instead of refusing.
+        /// </summary>
+        public static ElbowTakeoffEstimate EstimateElbowTakeoff(
+            MepSizeSpec size,
+            double turnAngleDeg,
+            bool? isVerticalTurn = null)
+        {
+            if (size == null || double.IsNaN(turnAngleDeg) || double.IsInfinity(turnAngleDeg) || turnAngleDeg <= 0.5)
+                return new ElbowTakeoffEstimate(0.0, 0.0);
+
+            double clampedAngle = Clamp(turnAngleDeg, 0.5, 135.0);
+            double tanHalf = Math.Tan(UnitConverter.DegreesToRadians(clampedAngle) * 0.5);
+
+            if (size.Shape == MepShapeKind.Round)
+            {
+                double d = Math.Max(0.0, size.DiameterMm);
+                return new ElbowTakeoffEstimate(
+                    Math.Round(0.5 * d * tanHalf, 2),
+                    Math.Round(1.0 * d * tanHalf, 2));
+            }
+
+            double w = Math.Max(0.0, size.WidthMm);
+            double h = Math.Max(0.0, size.HeightMm);
+            double minDim = (w > 0 && h > 0) ? Math.Min(w, h) : Math.Max(w, h);
+            double inPlaneDim = isVerticalTurn == true
+                ? (h > 0 ? h : minDim)
+                : (isVerticalTurn == false ? (w > 0 ? w : minDim) : Math.Max(w, h));
+
+            return new ElbowTakeoffEstimate(
+                Math.Round(0.5 * minDim * tanHalf, 2),
+                Math.Round(1.0 * inPlaneDim * tanHalf, 2));
+        }
+
+        /// <summary>
+        /// Predicts whether an orthogonal route between startMm and endMm requires at least one elbow
+        /// (either an internal bend between axes or an elbow at either connector port).
+        /// </summary>
+        public static bool RouteNeedsElbow(Vec3Mm startMm, Vec3Mm endMm, Vec3Mm? startDirection = null, Vec3Mm? endDirection = null)
+        {
+            double dx = Math.Abs(endMm.X - startMm.X);
+            double dy = Math.Abs(endMm.Y - startMm.Y);
+            double dz = Math.Abs(endMm.Z - startMm.Z);
+
+            int activeAxes = (dx >= AxisSnapThresholdMm ? 1 : 0) +
+                             (dy >= AxisSnapThresholdMm ? 1 : 0) +
+                             (dz >= AxisSnapThresholdMm ? 1 : 0);
+
+            if (activeAxes >= 2)
+                return true;
+
+            if (activeAxes == 0)
+                return false;
+
+            var effectiveEnd = new Vec3Mm(
+                dx < AxisSnapThresholdMm ? startMm.X : endMm.X,
+                dy < AxisSnapThresholdMm ? startMm.Y : endMm.Y,
+                dz < AxisSnapThresholdMm ? startMm.Z : endMm.Z);
+
+            Vec3Mm legDir = Normalize(effectiveEnd, startMm);
+            return ComputePortTurnAngleDeg(startDirection, legDir, isStartPort: true) > 11.5
+                || ComputePortTurnAngleDeg(endDirection, legDir, isStartPort: false) > 11.5;
+        }
+
+        /// <summary>
         /// Plans a simple orthogonal route (at most 3 legs) between two 3D points with Z-first or XY-first
         /// priority and obstacle clearance checking against world bounding boxes (mm).
         /// Axis offsets strictly under 25 mm are snapped to the start axis so no tiny legs are created.
+        /// Both ends of every leg (including elbows at start/end ports) are accounted for when checking
+        /// elbow takeoff room. Uncertain estimates warn and let Revit decide instead of refusing.
         /// </summary>
         public static bool TryPlanOrthogonalRoute(
             Vec3Mm startMm,
@@ -452,7 +562,10 @@ namespace ZG.Mcp.Core
             IReadOnlyList<BboxMm> obstacles,
             out OrthogonalRoutePlan plan,
             out string error,
-            double minElbowLegMm = 0.0)
+            double minElbowLegMm = 0.0,
+            MepSizeSpec size = null,
+            Vec3Mm? startDirection = null,
+            Vec3Mm? endDirection = null)
         {
             plan = null;
             error = null;
@@ -546,20 +659,35 @@ namespace ZG.Mcp.Core
                 ? new List<BboxMm>()
                 : obstacles.Where(b => b != null).Select(b => ViewMath.ExpandBbox(b, clearanceMm)).ToList();
 
-            double shortestRejectedLegMm = double.MaxValue;
-            double requiredElbowLegMm = Math.Max(AxisSnapThresholdMm, minElbowLegMm);
+            bool hasElbowRejection = false;
+            double bestRejectedShortfall = double.MaxValue;
+            double rejectedAvailableMm = 0.0;
+            double rejectedNeededMm = 0.0;
             bool anyBlockedByObstacle = false;
+            OrthogonalRoutePlan bestUncertainPlan = null;
 
             foreach (var (strategy, pts) in candidates)
             {
                 if (pts.Count < 2 || pts.Count > 4) continue; // at most 3 legs
 
-                double minRequired = pts.Count > 2 ? requiredElbowLegMm : AxisSnapThresholdMm;
-                double minLeg = FindShortestLegMm(pts);
-                if (minLeg < minRequired - 1e-6)
+                if (!EvaluateCandidateElbowRoom(
+                    pts,
+                    size,
+                    minElbowLegMm,
+                    startDirection,
+                    endDirection,
+                    out double failedAvailMm,
+                    out double failedNeededMm,
+                    out List<string> candidateWarnings))
                 {
-                    if (minLeg < shortestRejectedLegMm)
-                        shortestRejectedLegMm = minLeg;
+                    hasElbowRejection = true;
+                    double shortfall = failedNeededMm - failedAvailMm;
+                    if (shortfall < bestRejectedShortfall)
+                    {
+                        bestRejectedShortfall = shortfall;
+                        rejectedAvailableMm = failedAvailMm;
+                        rejectedNeededMm = failedNeededMm;
+                    }
                     continue;
                 }
 
@@ -573,20 +701,35 @@ namespace ZG.Mcp.Core
                 for (int i = 0; i < pts.Count - 1; i++)
                     totalLen += Distance3D(pts[i], pts[i + 1]);
 
-                plan = new OrthogonalRoutePlan
+                var candidatePlan = new OrthogonalRoutePlan
                 {
                     PointsMm = pts,
                     TotalLengthMm = Math.Round(totalLen, 2),
                     Strategy = strategy,
                     StartGapMm = 0.0,
-                    EndGapMm = endGapMm
+                    EndGapMm = endGapMm,
+                    Warnings = candidateWarnings
                 };
+
+                if (candidateWarnings.Count == 0)
+                {
+                    plan = candidatePlan;
+                    return true;
+                }
+
+                if (bestUncertainPlan == null)
+                    bestUncertainPlan = candidatePlan;
+            }
+
+            if (bestUncertainPlan != null)
+            {
+                plan = bestUncertainPlan;
                 return true;
             }
 
-            if (!anyBlockedByObstacle && shortestRejectedLegMm < double.MaxValue)
+            if (!anyBlockedByObstacle && hasElbowRejection)
             {
-                error = $"Shortest route leg ({Math.Round(shortestRejectedLegMm, 1)} mm) is shorter than the minimum length required for an elbow ({Math.Round(requiredElbowLegMm, 1)} mm).";
+                error = $"Insufficient elbow room: route leg has {Math.Round(rejectedAvailableMm, 1)} mm available, but at least {Math.Round(rejectedNeededMm, 1)} mm is needed for elbow takeoff.";
                 return false;
             }
 
@@ -594,16 +737,149 @@ namespace ZG.Mcp.Core
             return false;
         }
 
-        private static double FindShortestLegMm(List<Vec3Mm> pts)
+        private static bool EvaluateCandidateElbowRoom(
+            List<Vec3Mm> pts,
+            MepSizeSpec size,
+            double explicitMinElbowLegMm,
+            Vec3Mm? startDirection,
+            Vec3Mm? endDirection,
+            out double failedAvailableMm,
+            out double failedNeededMm,
+            out List<string> warnings)
         {
-            double shortest = double.MaxValue;
-            for (int i = 0; i < pts.Count - 1; i++)
+            failedAvailableMm = 0.0;
+            failedNeededMm = 0.0;
+            warnings = new List<string>();
+
+            int legCount = pts.Count - 1;
+            var dirs = new Vec3Mm[legCount];
+            var lens = new double[legCount];
+            for (int i = 0; i < legCount; i++)
             {
-                double len = Distance3D(pts[i], pts[i + 1]);
-                if (len < shortest) shortest = len;
+                dirs[i] = Normalize(pts[i + 1], pts[i]);
+                lens[i] = Distance3D(pts[i], pts[i + 1]);
             }
-            return shortest;
+
+            for (int i = 0; i < legCount; i++)
+            {
+                double hardSum = 0.0;
+                double nominalSum = 0.0;
+                int elbowEndCount = 0;
+
+                // Start end of leg i
+                if (i == 0)
+                {
+                    double startAngle = ComputePortTurnAngleDeg(startDirection, dirs[0], isStartPort: true);
+                    if (startAngle > 135.0)
+                    {
+                        warnings.Add($"Start connector faces away from leg 0 (turn {Math.Round(startAngle, 1)} deg); elbow takeoff is uncertain, letting Revit decide.");
+                    }
+                    else if (startAngle > 11.5)
+                    {
+                        elbowEndCount++;
+                        bool isVert = IsVerticalTurn(startDirection.Value, dirs[0]);
+                        ElbowTakeoffEstimate est = EstimateElbowTakeoff(size, startAngle, isVert);
+                        hardSum += est.HardMinMm;
+                        nominalSum += est.NominalMm;
+                    }
+                }
+                else
+                {
+                    double bendAngle = ComputeTurnAngleDeg(dirs[i - 1], dirs[i]);
+                    if (bendAngle > 0.5)
+                    {
+                        elbowEndCount++;
+                        bool isVert = IsVerticalTurn(dirs[i - 1], dirs[i]);
+                        ElbowTakeoffEstimate est = EstimateElbowTakeoff(size, bendAngle, isVert);
+                        hardSum += est.HardMinMm;
+                        nominalSum += est.NominalMm;
+                    }
+                }
+
+                // End end of leg i
+                if (i < legCount - 1)
+                {
+                    double bendAngle = ComputeTurnAngleDeg(dirs[i], dirs[i + 1]);
+                    if (bendAngle > 0.5)
+                    {
+                        elbowEndCount++;
+                        bool isVert = IsVerticalTurn(dirs[i], dirs[i + 1]);
+                        ElbowTakeoffEstimate est = EstimateElbowTakeoff(size, bendAngle, isVert);
+                        hardSum += est.HardMinMm;
+                        nominalSum += est.NominalMm;
+                    }
+                }
+                else
+                {
+                    double endAngle = ComputePortTurnAngleDeg(endDirection, dirs[legCount - 1], isStartPort: false);
+                    if (endAngle > 135.0)
+                    {
+                        warnings.Add($"End connector faces away from leg {i} (turn {Math.Round(endAngle, 1)} deg); elbow takeoff is uncertain, letting Revit decide.");
+                    }
+                    else if (endAngle > 11.5)
+                    {
+                        elbowEndCount++;
+                        bool isVert = IsVerticalTurn(dirs[legCount - 1], Negate(endDirection.Value));
+                        ElbowTakeoffEstimate est = EstimateElbowTakeoff(size, endAngle, isVert);
+                        hardSum += est.HardMinMm;
+                        nominalSum += est.NominalMm;
+                    }
+                }
+
+                double explicitMin = elbowEndCount > 0 && explicitMinElbowLegMm > 0.0
+                    ? elbowEndCount * explicitMinElbowLegMm
+                    : 0.0;
+
+                double hardNeeded = Math.Max(AxisSnapThresholdMm, Math.Max(hardSum, explicitMin));
+                double nominalNeeded = Math.Max(hardNeeded, nominalSum);
+
+                if (lens[i] < hardNeeded - 1e-6)
+                {
+                    failedAvailableMm = lens[i];
+                    failedNeededMm = hardNeeded;
+                    return false;
+                }
+
+                if (lens[i] < nominalNeeded - 1e-6)
+                {
+                    warnings.Add(
+                        $"Route leg {i} has {Math.Round(lens[i], 1)} mm available vs ~{Math.Round(nominalNeeded, 1)} mm estimated elbow takeoff " +
+                        $"(minimum geometric takeoff {Math.Round(hardNeeded, 1)} mm across {elbowEndCount} elbow end(s)); estimate is approximate, letting Revit decide.");
+                }
+            }
+
+            return true;
         }
+
+        private static double ComputePortTurnAngleDeg(Vec3Mm? portOutwardDir, Vec3Mm legDir, bool isStartPort)
+        {
+            if (!portOutwardDir.HasValue)
+                return 0.0;
+
+            Vec3Mm d = portOutwardDir.Value;
+            double len = Math.Sqrt(d.X * d.X + d.Y * d.Y + d.Z * d.Z);
+            if (len < 1e-6)
+                return 0.0;
+
+            Vec3Mm normPort = new Vec3Mm(d.X / len, d.Y / len, d.Z / len);
+            // At start port, straight continuation goes along +normPort.
+            // At end port, straight arrival goes into the port along -normPort.
+            Vec3Mm straightDir = isStartPort ? normPort : Negate(normPort);
+            return ComputeTurnAngleDeg(straightDir, legDir);
+        }
+
+        private static double ComputeTurnAngleDeg(Vec3Mm dir1, Vec3Mm dir2)
+        {
+            double dot = Clamp(dir1.X * dir2.X + dir1.Y * dir2.Y + dir1.Z * dir2.Z, -1.0, 1.0);
+            return UnitConverter.RadiansToDegrees(Math.Acos(dot), 3);
+        }
+
+        private static bool IsVerticalTurn(Vec3Mm dir1, Vec3Mm dir2)
+        {
+            return Math.Abs(dir1.Z) > 0.5 || Math.Abs(dir2.Z) > 0.5;
+        }
+
+        private static Vec3Mm Negate(Vec3Mm v) => new Vec3Mm(-v.X, -v.Y, -v.Z);
 
         /// <summary>
         /// Looks up default support spacing (mm) from a size-sorted spacing table.

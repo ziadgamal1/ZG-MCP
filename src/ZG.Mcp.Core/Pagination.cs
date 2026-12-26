@@ -147,6 +147,16 @@ namespace ZG.Mcp.Core
 
             if (clone["data"] is JObject dataObj)
             {
+                // Preserve get_operation envelope (status, operationId, result.ok, result.code,
+                // and prefix of result.message/fix/summary) by shortening only inner detail.
+                if (dataObj["operationId"] != null &&
+                    dataObj["status"] != null &&
+                    dataObj["result"] is JObject innerResult)
+                {
+                    CapOperationEnvelope(clone, innerResult, originalBytes, maxBytes);
+                    return clone;
+                }
+
                 // Repeatedly trim the largest JArray inside data until the payload fits.
                 while (GetUtf8ByteCount(clone) > maxBytes)
                 {
@@ -173,6 +183,222 @@ namespace ZG.Mcp.Core
                 ["maxBytes"] = maxBytes
             };
             return clone;
+        }
+
+        private static void CapOperationEnvelope(JObject clone, JObject innerResult, int originalBytes, int maxBytes)
+        {
+            const string suffix = "... [truncated]";
+
+            // 1. Try trimming arrays inside innerResult.data first.
+            if (innerResult["data"] is JObject innerDataObj)
+            {
+                bool trimmedAny = false;
+                while (GetUtf8ByteCount(clone) > maxBytes)
+                {
+                    JArray largest = FindLargestArray(innerDataObj);
+                    if (largest == null || largest.Count == 0)
+                        break;
+
+                    trimmedAny = true;
+                    int removeCount = Math.Max(1, largest.Count / 3);
+                    for (int i = 0; i < removeCount && largest.Count > 0; i++)
+                    {
+                        largest.RemoveAt(largest.Count - 1);
+                    }
+                }
+
+                if (trimmedAny)
+                    innerResult["truncated"] = true;
+            }
+
+            if (GetUtf8ByteCount(clone) <= maxBytes)
+                return;
+
+            // 2. Compact innerResult.data if still over budget.
+            if (innerResult["data"] != null)
+            {
+                int innerDataBytes = GetUtf8ByteCount(innerResult["data"]);
+                innerResult["data"] = new JObject
+                {
+                    ["truncated"] = true,
+                    ["originalBytes"] = innerDataBytes
+                };
+                innerResult["truncated"] = true;
+            }
+
+            if (GetUtf8ByteCount(clone) <= maxBytes)
+                return;
+
+            // 3. Compact innerResult.warnings if present and non-empty.
+            if (innerResult["warnings"] is JArray innerWarnings && innerWarnings.Count > 0)
+            {
+                int count = innerWarnings.Count;
+                innerResult["warnings"] = new JArray($"[{count} warning(s) truncated]");
+                innerResult["truncated"] = true;
+            }
+
+            if (GetUtf8ByteCount(clone) <= maxBytes)
+                return;
+
+            // 4. Shorten inner text fields (message, fix, summary) while keeping leading prefixes
+            //    and never dropping operationId, status, ok, or code.
+            innerResult["truncated"] = true;
+            string[] textKeys = { "message", "fix", "summary" };
+            var presentKeys = new List<string>();
+            var originalStrings = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (string key in textKeys)
+            {
+                if (innerResult[key]?.Type == JTokenType.String)
+                {
+                    string val = (string)innerResult[key] ?? string.Empty;
+                    presentKeys.Add(key);
+                    originalStrings[key] = val;
+                    innerResult[key] = string.Empty;
+                }
+            }
+
+            int baseBytes = GetUtf8ByteCount(clone);
+            int remainingBudget = Math.Max(0, maxBytes - baseBytes);
+
+            if (presentKeys.Count > 0 && remainingBudget > 0)
+            {
+                // Allocate budget fairly: short strings keep their full text, long strings share the rest.
+                var allocated = new Dictionary<string, int>(StringComparer.Ordinal);
+                var remainingKeys = new List<string>(presentKeys);
+                int pool = remainingBudget;
+
+                while (remainingKeys.Count > 0)
+                {
+                    int share = pool / remainingKeys.Count;
+                    bool shrunk = false;
+                    for (int i = remainingKeys.Count - 1; i >= 0; i--)
+                    {
+                        string k = remainingKeys[i];
+                        int needed = Encoding.UTF8.GetByteCount(JsonConvert.ToString(originalStrings[k])) - 2;
+                        if (needed <= share)
+                        {
+                            allocated[k] = needed;
+                            pool -= needed;
+                            remainingKeys.RemoveAt(i);
+                            shrunk = true;
+                        }
+                    }
+
+                    if (!shrunk)
+                    {
+                        int perKey = Math.Max(0, pool / remainingKeys.Count);
+                        foreach (string k in remainingKeys)
+                            allocated[k] = perKey;
+                        break;
+                    }
+                }
+
+                foreach (string k in presentKeys)
+                {
+                    string orig = originalStrings[k];
+                    int budget = allocated.TryGetValue(k, out int b) ? b : 0;
+                    innerResult[k] = TruncateJsonStringToByteBudget(orig, budget, suffix);
+                }
+
+                // Final safety trim in case JSON escaping pushed slightly over maxBytes.
+                while (GetUtf8ByteCount(clone) > maxBytes)
+                {
+                    string longestKey = null;
+                    int longestLen = 0;
+                    foreach (string k in presentKeys)
+                    {
+                        string cur = (string)innerResult[k] ?? string.Empty;
+                        if (cur.Length > longestLen)
+                        {
+                            longestLen = cur.Length;
+                            longestKey = k;
+                        }
+                    }
+
+                    if (longestKey == null || longestLen <= suffix.Length + 1)
+                        break;
+
+                    int targetLen = Math.Max(suffix.Length + 1, longestLen - Math.Max(16, longestLen / 4));
+                    innerResult[longestKey] = TruncateCharsWithSuffix(originalStrings[longestKey], targetLen, suffix);
+                }
+            }
+
+            if (GetUtf8ByteCount(clone) > maxBytes && innerResult["data"] != null)
+            {
+                innerResult.Remove("data");
+                innerResult["originalBytes"] = originalBytes;
+            }
+        }
+
+        private static string TruncateJsonStringToByteBudget(string value, int maxJsonContentBytes, string suffix)
+        {
+            if (string.IsNullOrEmpty(value))
+                return string.Empty;
+
+            int fullBytes = Encoding.UTF8.GetByteCount(JsonConvert.ToString(value)) - 2;
+            if (fullBytes <= maxJsonContentBytes)
+                return value;
+
+            if (maxJsonContentBytes <= 0)
+                return string.Empty;
+
+            int suffixBytes = Encoding.UTF8.GetByteCount(JsonConvert.ToString(suffix)) - 2;
+            if (maxJsonContentBytes <= suffixBytes)
+                return TruncateUtf8Chars(value, maxJsonContentBytes);
+
+            int prefixBudget = maxJsonContentBytes - suffixBytes;
+            // Binary search character count whose JSON-escaped UTF-8 length fits prefixBudget.
+            int lo = 0;
+            int hi = value.Length;
+            while (lo < hi)
+            {
+                int mid = (lo + hi + 1) / 2;
+                int adjusted = AdjustSurrogateBoundary(value, mid);
+                if (adjusted <= lo)
+                    break;
+                int bytes = Encoding.UTF8.GetByteCount(JsonConvert.ToString(value.Substring(0, adjusted))) - 2;
+                if (bytes <= prefixBudget)
+                    lo = adjusted;
+                else
+                    hi = adjusted - 1;
+            }
+
+            return value.Substring(0, lo) + suffix;
+        }
+
+        private static string TruncateCharsWithSuffix(string value, int maxChars, string suffix)
+        {
+            if (string.IsNullOrEmpty(value) || value.Length <= maxChars)
+                return value ?? string.Empty;
+            int prefixLen = Math.Max(0, maxChars - suffix.Length);
+            prefixLen = AdjustSurrogateBoundary(value, prefixLen);
+            return value.Substring(0, prefixLen) + suffix;
+        }
+
+        private static string TruncateUtf8Chars(string value, int maxBytes)
+        {
+            int lo = 0;
+            int hi = value.Length;
+            while (lo < hi)
+            {
+                int mid = (lo + hi + 1) / 2;
+                int adjusted = AdjustSurrogateBoundary(value, mid);
+                if (adjusted <= lo)
+                    break;
+                int bytes = Encoding.UTF8.GetByteCount(JsonConvert.ToString(value.Substring(0, adjusted))) - 2;
+                if (bytes <= maxBytes)
+                    lo = adjusted;
+                else
+                    hi = adjusted - 1;
+            }
+            return value.Substring(0, lo);
+        }
+
+        private static int AdjustSurrogateBoundary(string value, int length)
+        {
+            if (length > 0 && length < value.Length && char.IsHighSurrogate(value[length - 1]))
+                return length - 1;
+            return length;
         }
 
         private static JArray FindLargestArray(JObject root)

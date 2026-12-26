@@ -166,11 +166,21 @@ namespace ZG.Mcp.Revit.Tools
 
             if (curve is Pipe)
             {
-                return TrySetDoubleParam(curve, BuiltInParameter.RBS_PIPE_DIAMETER_PARAM, UnitConverter.MmToFeet(size.NominalMaxDimensionMm), "Diameter", out error);
+                if (size.Shape != MepShapeKind.Round)
+                {
+                    error = $"Rectangular/2D size ({size.WidthMm}x{size.HeightMm} mm) is not valid for a pipe.";
+                    return false;
+                }
+                return TrySetDoubleParam(curve, BuiltInParameter.RBS_PIPE_DIAMETER_PARAM, UnitConverter.MmToFeet(size.DiameterMm), "Diameter", out error);
             }
             if (curve is Conduit)
             {
-                return TrySetDoubleParam(curve, BuiltInParameter.RBS_CONDUIT_DIAMETER_PARAM, UnitConverter.MmToFeet(size.NominalMaxDimensionMm), "Diameter", out error);
+                if (size.Shape != MepShapeKind.Round)
+                {
+                    error = $"Rectangular/2D size ({size.WidthMm}x{size.HeightMm} mm) is not valid for a conduit.";
+                    return false;
+                }
+                return TrySetDoubleParam(curve, BuiltInParameter.RBS_CONDUIT_DIAMETER_PARAM, UnitConverter.MmToFeet(size.DiameterMm), "Diameter", out error);
             }
             if (curve is CableTray)
             {
@@ -286,28 +296,133 @@ namespace ZG.Mcp.Revit.Tools
             }
         }
 
-        public static bool HasValidElbowRule(MEPCurveType curveType)
+        public static MepSizeSpec ExtractSizeFromCurve(MEPCurve curve)
         {
-            if (curveType == null) return false;
+            if (curve is Pipe)
+            {
+                Parameter p = curve.get_Parameter(BuiltInParameter.RBS_PIPE_DIAMETER_PARAM);
+                if (p != null && p.HasValue && p.AsDouble() > 0)
+                    return new MepSizeSpec { Shape = MepShapeKind.Round, DiameterMm = UnitConverter.FeetToMm(p.AsDouble(), 2) };
+            }
+            else if (curve is Duct duct)
+            {
+                MepShapeKind? shape = duct.DuctType != null ? MapConnectorProfile(duct.DuctType.Shape) : null;
+                if (shape == MepShapeKind.Round)
+                {
+                    Parameter d = curve.get_Parameter(BuiltInParameter.RBS_CURVE_DIAMETER_PARAM);
+                    if (d != null && d.HasValue && d.AsDouble() > 0)
+                        return new MepSizeSpec { Shape = MepShapeKind.Round, DiameterMm = UnitConverter.FeetToMm(d.AsDouble(), 2) };
+                }
+                else
+                {
+                    Parameter w = curve.get_Parameter(BuiltInParameter.RBS_CURVE_WIDTH_PARAM);
+                    Parameter h = curve.get_Parameter(BuiltInParameter.RBS_CURVE_HEIGHT_PARAM);
+                    if (w != null && w.HasValue && w.AsDouble() > 0 && h != null && h.HasValue && h.AsDouble() > 0)
+                    {
+                        return new MepSizeSpec
+                        {
+                            Shape = shape ?? MepShapeKind.Rectangular,
+                            WidthMm = UnitConverter.FeetToMm(w.AsDouble(), 2),
+                            HeightMm = UnitConverter.FeetToMm(h.AsDouble(), 2)
+                        };
+                    }
+                    Parameter d = curve.get_Parameter(BuiltInParameter.RBS_CURVE_DIAMETER_PARAM);
+                    if (d != null && d.HasValue && d.AsDouble() > 0)
+                        return new MepSizeSpec { Shape = MepShapeKind.Round, DiameterMm = UnitConverter.FeetToMm(d.AsDouble(), 2) };
+                }
+            }
+            else if (curve is Conduit)
+            {
+                Parameter d = curve.get_Parameter(BuiltInParameter.RBS_CONDUIT_DIAMETER_PARAM);
+                if (d != null && d.HasValue && d.AsDouble() > 0)
+                    return new MepSizeSpec { Shape = MepShapeKind.Round, DiameterMm = UnitConverter.FeetToMm(d.AsDouble(), 2) };
+            }
+            else if (curve is CableTray)
+            {
+                Parameter w = curve.get_Parameter(BuiltInParameter.RBS_CABLETRAY_WIDTH_PARAM);
+                Parameter h = curve.get_Parameter(BuiltInParameter.RBS_CABLETRAY_HEIGHT_PARAM);
+                if (w != null && w.HasValue && w.AsDouble() > 0 && h != null && h.HasValue && h.AsDouble() > 0)
+                    return new MepSizeSpec { Shape = MepShapeKind.Rectangular, WidthMm = UnitConverter.FeetToMm(w.AsDouble(), 2), HeightMm = UnitConverter.FeetToMm(h.AsDouble(), 2) };
+            }
+
+            return null;
+        }
+
+        public static List<MepElbowRule> ExtractElbowRules(MEPCurveType curveType)
+        {
+            var rules = new List<MepElbowRule>();
+            if (curveType == null) return rules;
             RoutingPreferenceManager rpm = curveType.RoutingPreferenceManager;
-            if (rpm == null) return false;
+            if (rpm == null) return rules;
 
             int count = rpm.GetNumberOfRules(RoutingPreferenceRuleGroupType.Elbows);
             for (int i = 0; i < count; i++)
             {
                 RoutingPreferenceRule rule = rpm.GetRule(RoutingPreferenceRuleGroupType.Elbows, i);
-                if (rule != null &&
-                    RevitCompat.IsValidId(rule.MEPPartId) &&
-                    curveType.Document.GetElement(rule.MEPPartId) != null)
+                if (rule == null) continue;
+
+                bool hasValidPart = RevitCompat.IsValidId(rule.MEPPartId)
+                    && curveType.Document.GetElement(rule.MEPPartId) != null;
+
+                double? minMm = null;
+                double? maxMm = null;
+                for (int c = 0; c < rule.NumberOfCriteria; c++)
                 {
-                    return true;
+                    if (rule.GetCriterion(c) is PrimarySizeCriterion psc)
+                    {
+                        if (psc.MinimumSize > 0.0 && psc.MinimumSize < 1e9)
+                            minMm = UnitConverter.FeetToMm(psc.MinimumSize, 4);
+                        if (psc.MaximumSize > 0.0 && psc.MaximumSize < 1e9)
+                            maxMm = UnitConverter.FeetToMm(psc.MaximumSize, 4);
+                        break;
+                    }
                 }
+
+                rules.Add(new MepElbowRule(hasValidPart, minMm, maxMm));
             }
 
-            return false;
+            return rules;
         }
 
-        public static List<MepTypeCandidate> CollectDuctTypeCandidates(Document doc, out Dictionary<long, DuctType> byId)
+        public static bool HasValidElbowRule(MEPCurveType curveType, MepSizeSpec size = null)
+        {
+            if (curveType == null) return false;
+            RoutingPreferenceManager rpm = curveType.RoutingPreferenceManager;
+            if (rpm == null) return false;
+
+            if (size == null)
+            {
+                int count = rpm.GetNumberOfRules(RoutingPreferenceRuleGroupType.Elbows);
+                for (int i = 0; i < count; i++)
+                {
+                    RoutingPreferenceRule rule = rpm.GetRule(RoutingPreferenceRuleGroupType.Elbows, i);
+                    if (rule != null &&
+                        RevitCompat.IsValidId(rule.MEPPartId) &&
+                        curveType.Document.GetElement(rule.MEPPartId) != null)
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
+
+            try
+            {
+                var conditions = new RoutingConditions(RoutingPreferenceErrorLevel.None);
+                conditions.AppendCondition(new RoutingCondition(UnitConverter.MmToFeet(size.NominalMaxDimensionMm)));
+                ElementId partId = rpm.GetMEPPartId(RoutingPreferenceRuleGroupType.Elbows, conditions);
+                return RevitCompat.IsValidId(partId) && curveType.Document.GetElement(partId) != null;
+            }
+            catch
+            {
+                return MepRoutingSelection.HasApplicableElbowRule(ExtractElbowRules(curveType), size);
+            }
+        }
+
+        public static List<MepTypeCandidate> CollectDuctTypeCandidates(
+            Document doc,
+            out Dictionary<long, DuctType> byId,
+            MepSizeSpec size = null)
         {
             byId = new Dictionary<long, DuctType>();
             var list = new List<MepTypeCandidate>();
@@ -321,12 +436,15 @@ namespace ZG.Mcp.Revit.Tools
                     RevitModellingHelpers.FormatTypeLabel(dt),
                     dt.Name,
                     MapConnectorProfile(dt.Shape),
-                    HasValidElbowRule(dt)));
+                    HasValidElbowRule(dt, size)));
             }
             return list;
         }
 
-        public static List<MepTypeCandidate> CollectPipeTypeCandidates(Document doc, out Dictionary<long, PipeType> byId)
+        public static List<MepTypeCandidate> CollectPipeTypeCandidates(
+            Document doc,
+            out Dictionary<long, PipeType> byId,
+            MepSizeSpec size = null)
         {
             byId = new Dictionary<long, PipeType>();
             var list = new List<MepTypeCandidate>();
@@ -340,7 +458,7 @@ namespace ZG.Mcp.Revit.Tools
                     RevitModellingHelpers.FormatTypeLabel(pt),
                     pt.Name,
                     MepShapeKind.Round,
-                    HasValidElbowRule(pt)));
+                    HasValidElbowRule(pt, size)));
             }
             return list;
         }
@@ -352,7 +470,8 @@ namespace ZG.Mcp.Revit.Tools
             MepShapeKind? desiredShape,
             bool routeHasBend,
             out bool chosenAutomatically,
-            out ToolResult error)
+            out ToolResult error,
+            MepSizeSpec size = null)
         {
             if (typeId.HasValue || !string.IsNullOrWhiteSpace(typeName))
             {
@@ -362,10 +481,16 @@ namespace ZG.Mcp.Revit.Tools
 
             chosenAutomatically = true;
             error = null;
-            List<MepTypeCandidate> candidates = CollectDuctTypeCandidates(doc, out Dictionary<long, DuctType> byId);
-            MepTypeCandidate selected = MepRoutingSelection.SelectAutoType(candidates, desiredShape, routeHasBend);
+            List<MepTypeCandidate> candidates = CollectDuctTypeCandidates(doc, out Dictionary<long, DuctType> byId, size);
+            MepTypeCandidate selected = MepRoutingSelection.SelectAutoType(candidates, desiredShape, routeHasBend, size);
             if (selected != null && byId.TryGetValue(selected.Id, out DuctType resolved))
                 return resolved;
+
+            if (desiredShape.HasValue)
+            {
+                error = MepRoutingSelection.BuildMissingShapeError(desiredShape.Value, candidates, doc.Title);
+                return null;
+            }
 
             error = ToolResult.Error(
                 "TYPE_NOT_FOUND",
@@ -380,7 +505,8 @@ namespace ZG.Mcp.Revit.Tools
             string typeName,
             bool routeHasBend,
             out bool chosenAutomatically,
-            out ToolResult error)
+            out ToolResult error,
+            MepSizeSpec size = null)
         {
             if (typeId.HasValue || !string.IsNullOrWhiteSpace(typeName))
             {
@@ -390,8 +516,8 @@ namespace ZG.Mcp.Revit.Tools
 
             chosenAutomatically = true;
             error = null;
-            List<MepTypeCandidate> candidates = CollectPipeTypeCandidates(doc, out Dictionary<long, PipeType> byId);
-            MepTypeCandidate selected = MepRoutingSelection.SelectAutoType(candidates, MepShapeKind.Round, routeHasBend);
+            List<MepTypeCandidate> candidates = CollectPipeTypeCandidates(doc, out Dictionary<long, PipeType> byId, size);
+            MepTypeCandidate selected = MepRoutingSelection.SelectAutoType(candidates, MepShapeKind.Round, routeHasBend, size);
             if (selected != null && byId.TryGetValue(selected.Id, out PipeType resolved))
                 return resolved;
 
@@ -402,20 +528,22 @@ namespace ZG.Mcp.Revit.Tools
             return null;
         }
 
-        public static string BuildNoFittingFix(Document doc, MEPCurve curve, string defaultFix)
+        public static string BuildNoFittingFix(Document doc, MEPCurve curve, string defaultFix, MepSizeSpec size = null)
         {
+            MepSizeSpec effectiveSize = size ?? ExtractSizeFromCurve(curve);
+
             if (curve is Duct duct)
             {
                 MepShapeKind? shape = duct.DuctType != null ? MapConnectorProfile(duct.DuctType.Shape) : null;
-                List<MepTypeCandidate> candidates = CollectDuctTypeCandidates(doc, out _);
-                List<string> elbowTypes = MepRoutingSelection.GetElbowCapableTypeNames(candidates, shape, maxCount: 5);
+                List<MepTypeCandidate> candidates = CollectDuctTypeCandidates(doc, out _, effectiveSize);
+                List<string> elbowTypes = MepRoutingSelection.GetElbowCapableTypeNames(candidates, shape, maxCount: 5, size: effectiveSize);
                 return MepRoutingSelection.BuildNoFittingFix(defaultFix, elbowTypes, "ductType");
             }
 
             if (curve is Pipe)
             {
-                List<MepTypeCandidate> candidates = CollectPipeTypeCandidates(doc, out _);
-                List<string> elbowTypes = MepRoutingSelection.GetElbowCapableTypeNames(candidates, MepShapeKind.Round, maxCount: 5);
+                List<MepTypeCandidate> candidates = CollectPipeTypeCandidates(doc, out _, effectiveSize);
+                List<string> elbowTypes = MepRoutingSelection.GetElbowCapableTypeNames(candidates, MepShapeKind.Round, maxCount: 5, size: effectiveSize);
                 return MepRoutingSelection.BuildNoFittingFix(defaultFix, elbowTypes, "pipeType");
             }
 

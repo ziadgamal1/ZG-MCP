@@ -73,7 +73,7 @@ namespace ZG.Mcp.Revit.Tools
 
             bool routeHasBend = analysis.Bends.Any(b => b.TurnAngleDeg > 0.5);
             PipeType pipeType = MepHelpers.ResolvePipeType(
-                doc, args?["pipeTypeId"]?.Value<long?>(), args?["pipeType"]?.Value<string>(), routeHasBend, out bool typeChosenAutomatically, out ToolResult ptErr);
+                doc, args?["pipeTypeId"]?.Value<long?>(), args?["pipeType"]?.Value<string>(), routeHasBend, out bool typeChosenAutomatically, out ToolResult ptErr, size);
             if (pipeType == null) return ptErr;
 
             bool dryRun = args?["dry_run"]?.Value<bool?>() ?? false;
@@ -129,8 +129,16 @@ namespace ZG.Mcp.Revit.Tools
             MepShapeKind? desiredShape = size?.Shape;
 
             DuctType ductType = MepHelpers.ResolveDuctType(
-                doc, ductTypeId, ductTypeName, desiredShape, routeHasBend, out bool typeChosenAutomatically, out ToolResult dtErr);
+                doc, ductTypeId, ductTypeName, desiredShape, routeHasBend, out bool typeChosenAutomatically, out ToolResult dtErr, size);
             if (ductType == null) return dtErr;
+
+            MepShapeKind? ductProfile = MepHelpers.MapConnectorProfile(ductType.Shape);
+            if (size != null && ductProfile.HasValue)
+            {
+                ToolResult profileErr = MepRoutingSelection.ValidateSizeAgainstProfile(
+                    size, ductProfile.Value, RevitModellingHelpers.FormatTypeLabel(ductType));
+                if (profileErr != null) return profileErr;
+            }
 
             bool dryRun = args?["dry_run"]?.Value<bool?>() ?? false;
             return BuildMepRoute(

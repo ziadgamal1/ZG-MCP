@@ -71,7 +71,7 @@ namespace ZG.Mcp.Core.Tests
         public void SourceGuard_OnlyRevitTransactionHelperCreatesRawTransactions()
         {
             string revitSrcDir = FindRevitSourceDir();
-            var rx = new Regex(@"\bnew\s+Transaction\s*\(", RegexOptions.Compiled);
+            var rx = new Regex(@"\bnew\s+(?:global::)?(?:[A-Za-z_][A-Za-z0-9_]*\.)*Transaction\s*\(", RegexOptions.Compiled);
             var violations = new List<string>();
             int helperMatches = 0;
 

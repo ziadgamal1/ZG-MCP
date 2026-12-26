@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
@@ -11,23 +10,14 @@ namespace ZG.Mcp.Revit.Dispatch
 {
     /// <summary>
     /// Marshals every tool invocation onto Revit's API thread through a single ExternalEvent queue,
-    /// tracks timed-out still-running operations without double-execution races, and dismisses
+    /// delegates atomic timeout/cancel/completion tracking to WorkQueueDispatcher, and dismisses
     /// non-failure Revit dialogs only while a tool is actively executing.
     /// </summary>
     public sealed class RevitDispatcher : IExternalEventHandler
     {
         public static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(60);
 
-        private sealed class WorkItem
-        {
-            public string OperationId;
-            public Func<UIApplication, ToolResult> Action;
-            public TaskCompletionSource<ToolResult> Completion;
-            public WorkItemStateMachine State = new WorkItemStateMachine();
-        }
-
-        private readonly ConcurrentQueue<WorkItem> _queue = new ConcurrentQueue<WorkItem>();
-        private readonly OperationTracker _operations = new OperationTracker();
+        private readonly WorkQueueDispatcher<UIApplication> _core = new WorkQueueDispatcher<UIApplication>();
         private ExternalEvent _externalEvent;
         private volatile List<string> _activeDialogWarnings;
 
@@ -49,7 +39,7 @@ namespace ZG.Mcp.Revit.Dispatch
         /// </summary>
         public ToolResult GetOperationStatus(string operationId)
         {
-            return _operations.BuildGetOperationResult(operationId);
+            return _core.GetOperationStatus(operationId);
         }
 
         /// <summary>
@@ -69,15 +59,13 @@ namespace ZG.Mcp.Revit.Dispatch
             else if (e is MessageBoxShowingEventArgs mb)
                 text = mb.Message ?? string.Empty;
 
-            if (!e.OverrideResult((int)TaskDialogResult.Cancel))
-            {
-                e.OverrideResult((int)TaskDialogResult.Close);
-            }
+            bool dismissed = e.OverrideResult((int)TaskDialogResult.Cancel)
+                || e.OverrideResult((int)TaskDialogResult.Close);
 
-            sink.Add(RevitFailureHelper.FormatDialogWarning(dialogId, text));
+            sink.Add(RevitFailureHelper.FormatDialogWarning(dialogId, text, dismissed));
         }
 
-        public async Task<ToolResult> ExecuteOnRevitThreadAsync(
+        public Task<ToolResult> ExecuteOnRevitThreadAsync(
             Func<UIApplication, ToolResult> work,
             TimeSpan? timeout = null,
             CancellationToken cancellationToken = default)
@@ -85,94 +73,30 @@ namespace ZG.Mcp.Revit.Dispatch
             if (work == null) throw new ArgumentNullException(nameof(work));
             if (_externalEvent == null)
             {
-                return ToolResult.Error(
+                return Task.FromResult(ToolResult.Error(
                     "DISPATCHER_NOT_READY",
                     "Revit ExternalEvent dispatcher is not initialized.",
-                    "Restart Revit or reload the ZG MCP add-in.");
-            }
-
-            var item = new WorkItem
-            {
-                OperationId = OperationTracker.NewOperationId(),
-                Action = work,
-                Completion = new TaskCompletionSource<ToolResult>(TaskCreationOptions.RunContinuationsAsynchronously)
-            };
-
-            _queue.Enqueue(item);
-
-            ExternalEventRequest req = _externalEvent.Raise();
-            if (req == ExternalEventRequest.Denied && item.State.TryCancel())
-            {
-                return ToolResult.Error(
-                    "REVIT_BUSY",
-                    "Revit denied the external event request; nothing was executed.",
-                    "Nothing was executed; Revit is in a modal dialog or editing mode. Finish it and retry.");
+                    "Restart Revit or reload the ZG MCP add-in."));
             }
 
             TimeSpan effectiveTimeout = timeout ?? DefaultTimeout;
-            using (var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
-            {
-                Task delayTask = Task.Delay(effectiveTimeout, timeoutCts.Token);
-                Task completed = await Task.WhenAny(item.Completion.Task, delayTask).ConfigureAwait(false);
-                if (completed == item.Completion.Task)
-                {
-                    timeoutCts.Cancel();
-                    return await item.Completion.Task.ConfigureAwait(false);
-                }
-
-                // Atomic compare-exchange decides whether the work never started (Cancelled) or is Running.
-                if (item.State.TryCancel())
-                {
-                    if (cancellationToken.IsCancellationRequested)
-                    {
-                        return ToolResult.Error(
-                            "CANCELLED",
-                            "Request was cancelled before Revit started it; nothing was executed.",
-                            "Nothing was executed; safe to retry.");
-                    }
-
-                    return OperationTracker.BuildQueuedTimeoutError((int)effectiveTimeout.TotalSeconds);
-                }
-
-                // Work already transitioned to Running (or finished in the instant after WhenAny).
-                if (item.Completion.Task.IsCompleted)
-                {
-                    return await item.Completion.Task.ConfigureAwait(false);
-                }
-
-                _operations.RegisterRunning(item.OperationId);
-                _ = item.Completion.Task.ContinueWith(
-                    t =>
-                    {
-                        ToolResult finalRes = t.Status == TaskStatus.RanToCompletion
-                            ? t.Result
-                            : ToolResult.Error(
-                                "TOOL_ERROR",
-                                t.Exception?.GetBaseException().Message ?? "Operation failed.",
-                                "Check the Revit Activity Log.");
-                        _operations.Complete(item.OperationId, finalRes);
-                    },
-                    CancellationToken.None,
-                    TaskContinuationOptions.ExecuteSynchronously,
-                    TaskScheduler.Default);
-
-                return OperationTracker.BuildStillRunningError(item.OperationId, (int)effectiveTimeout.TotalSeconds);
-            }
+            return _core.EnqueueAndWaitAsync(
+                work,
+                effectiveTimeout,
+                cancellationToken,
+                signalWorker: () => _externalEvent.Raise() != ExternalEventRequest.Denied);
         }
 
         public void Execute(UIApplication app)
         {
-            while (_queue.TryDequeue(out WorkItem item))
+            _core.Drain(app, (action, uiApp) =>
             {
-                if (!item.State.TryStart())
-                    continue;
-
                 var dialogWarnings = new List<string>();
                 ToolResult result;
                 _activeDialogWarnings = dialogWarnings;
                 try
                 {
-                    result = item.Action(app)
+                    result = action(uiApp)
                         ?? ToolResult.Error("TOOL_ERROR", "Tool returned null.", "Check the Revit Activity Log.");
                 }
                 catch (Exception ex)
@@ -189,9 +113,8 @@ namespace ZG.Mcp.Revit.Dispatch
                     result = RevitFailureHelper.AttachDialogWarnings(result, dialogWarnings);
                 }
 
-                item.State.TryComplete();
-                item.Completion.TrySetResult(result);
-            }
+                return result;
+            });
         }
 
         public string GetName() => "ZG MCP ExternalEvent Dispatcher";

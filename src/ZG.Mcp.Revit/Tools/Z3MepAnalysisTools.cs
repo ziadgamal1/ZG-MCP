@@ -233,46 +233,36 @@ namespace ZG.Mcp.Revit.Tools
             if (cFrom.Domain != cTo.Domain)
                 return ToolResult.Error("DOMAIN_MISMATCH", $"Cannot route between {cFrom.Domain} and {cTo.Domain}.", "Select connectors in the same MEP domain.");
 
+            MepRouteDomain routeDomain = ClassifyRouteDomain(cFrom.Domain, eFrom, eTo);
             string ductTypeArg = args?["ductType"]?.Value<string>();
             string pipeTypeArg = args?["pipeType"]?.Value<string>();
-            if (cFrom.Domain == Domain.DomainPiping && !string.IsNullOrWhiteSpace(ductTypeArg))
-                return ToolResult.Error("INVALID_PARAMS", "'ductType' only applies to HVAC duct routes.", "Use 'pipeType' for piping routes.");
-            if (cFrom.Domain == Domain.DomainHvac && !string.IsNullOrWhiteSpace(pipeTypeArg))
-                return ToolResult.Error("INVALID_PARAMS", "'pipeType' only applies to piping routes.", "Use 'ductType' for HVAC duct routes.");
+
+            // Validate domain-specific type and size arguments before planning.
+            ToolResult domainTypeErr = MepRoutingSelection.ValidateRouteDomainArgs(routeDomain, ductTypeArg, pipeTypeArg, null);
+            if (domainTypeErr != null) return domainTypeErr;
+
+            bool allowRectSize = routeDomain == MepRouteDomain.Hvac || routeDomain == MepRouteDomain.CableTray;
+            if (!MepHelpers.TryResolveSizeArgs(args, allowRect: allowRectSize, requireSize: false, out MepSizeSpec explicitSize, out ToolResult sizeErr))
+                return sizeErr;
+
+            ToolResult domainSizeErr = MepRoutingSelection.ValidateRouteDomainArgs(routeDomain, ductTypeArg, pipeTypeArg, explicitSize);
+            if (domainSizeErr != null) return domainSizeErr;
 
             string order = (args?["order"]?.Value<string>() ?? "xy_first").Trim().ToLowerInvariant();
             double clearanceMm = args?["clearanceMm"]?.Value<double?>() ?? 50.0;
             bool dryRun = args?["dry_run"]?.Value<bool?>() ?? false;
 
-            // Infer size from explicit override or start connector.
-            MepSizeSpec size = null;
-            if (!MepHelpers.TryResolveSizeArgs(args, allowRect: true, requireSize: false, out size, out ToolResult sizeErr))
-                return sizeErr;
-            if (size == null)
-                size = ExtractSizeFromConnector(cFrom);
+            // Keep connector profile separate from dimensions.
+            MepShapeKind? connectorProfile = MepHelpers.MapConnectorProfile(cFrom.Shape);
+            MepSizeSpec size = explicitSize ?? ExtractSizeFromConnector(cFrom);
 
             var startMm = new Vec3Mm(UnitConverter.FeetToMm(cFrom.Origin.X, 2), UnitConverter.FeetToMm(cFrom.Origin.Y, 2), UnitConverter.FeetToMm(cFrom.Origin.Z, 2));
             var endMm = new Vec3Mm(UnitConverter.FeetToMm(cTo.Origin.X, 2), UnitConverter.FeetToMm(cTo.Origin.Y, 2), UnitConverter.FeetToMm(cTo.Origin.Z, 2));
+            Vec3Mm? startDir = TryGetConnectorDirection(cFrom);
+            Vec3Mm? endDir = TryGetConnectorDirection(cTo);
 
-            // Collect nearby obstacle bounding boxes inside the search corridor (excluding endpoints).
-            List<BboxMm> obstacles = CollectCorridorObstacles(doc, startMm, endMm, clearanceMm + 500.0, fromId.Value, toId.Value);
-
-            if (!MepMath.TryPlanOrthogonalRoute(startMm, endMm, order, clearanceMm, obstacles, out OrthogonalRoutePlan plan, out string planErr))
-            {
-                bool isObstacleError = planErr != null && planErr.IndexOf("collide", StringComparison.OrdinalIgnoreCase) >= 0;
-                return isObstacleError
-                    ? ToolResult.Error("NO_CLEAR_ROUTE", planErr, "Try switching 'order' between xy_first and z_first, reducing clearanceMm, or routing manually with create_pipes/create_ducts.")
-                    : ToolResult.Error("INVALID_GEOMETRY", planErr, "Check endpoint spacing or connect close ends directly with connect_elements.");
-            }
-
-            if (!MepMath.TryAnalyzeRoutePolyline(plan.PointsMm, null, out RouteAnalysisResult analysis, out string routeErr))
-                return ToolResult.Error("INVALID_GEOMETRY", routeErr, "Check endpoint connector spacing.");
-
-            var plannedPointsArr = new JArray(plan.PointsMm.Select(p => new JArray(p.ToArray())));
-
-            bool routeHasBend = analysis.Bends.Any(b => b.TurnAngleDeg > 0.5)
-                || EndpointNeedsElbow(cFrom, analysis.Legs[0])
-                || EndpointNeedsElbow(cTo, analysis.Legs[analysis.Legs.Count - 1]);
+            // Predict bend need from endpoints and connector normals so type & size are resolved before final planning.
+            bool routeHasBend = MepMath.RouteNeedsElbow(startMm, endMm, startDir, endDir);
 
             Level level = (eFrom as MEPCurve)?.ReferenceLevel
                 ?? (RevitCompat.IsValidId(eFrom.LevelId) ? doc.GetElement(eFrom.LevelId) as Level : null)
@@ -285,7 +275,7 @@ namespace ZG.Mcp.Revit.Tools
             string resolvedTypeLabel = null;
             bool typeChosenAutomatically = false;
 
-            if (cFrom.Domain == Domain.DomainPiping)
+            if (routeDomain == MepRouteDomain.Piping)
             {
                 domainLabel = "pipe";
                 PipingSystemType sysType = ResolveEndpointPipingSystem(doc, eFrom, sysOverride, out ToolResult sErr);
@@ -294,7 +284,7 @@ namespace ZG.Mcp.Revit.Tools
                 PipeType pipeType;
                 if (!string.IsNullOrWhiteSpace(pipeTypeArg))
                 {
-                    pipeType = MepHelpers.ResolvePipeType(doc, null, pipeTypeArg, routeHasBend, out typeChosenAutomatically, out ToolResult ptErr);
+                    pipeType = MepHelpers.ResolvePipeType(doc, null, pipeTypeArg, routeHasBend, out typeChosenAutomatically, out ToolResult ptErr, size);
                     if (pipeType == null) return ptErr;
                 }
                 else if (eFrom is Pipe startPipe && startPipe.PipeType != null)
@@ -304,7 +294,7 @@ namespace ZG.Mcp.Revit.Tools
                 }
                 else
                 {
-                    pipeType = MepHelpers.ResolvePipeType(doc, null, null, routeHasBend, out typeChosenAutomatically, out ToolResult ptErr);
+                    pipeType = MepHelpers.ResolvePipeType(doc, null, null, routeHasBend, out typeChosenAutomatically, out ToolResult ptErr, size);
                     if (pipeType == null) return ptErr;
                 }
 
@@ -312,7 +302,7 @@ namespace ZG.Mcp.Revit.Tools
                 resolvedTypeLabel = RevitModellingHelpers.FormatTypeLabel(pipeType);
                 createSeg = (p0, p1) => Pipe.Create(doc, sysType.Id, pipeType.Id, level.Id, p0, p1);
             }
-            else if (cFrom.Domain == Domain.DomainHvac)
+            else if (routeDomain == MepRouteDomain.Hvac)
             {
                 domainLabel = "duct";
                 MechanicalSystemType sysType = ResolveEndpointMechSystem(doc, eFrom, sysOverride, out ToolResult sErr);
@@ -321,7 +311,7 @@ namespace ZG.Mcp.Revit.Tools
                 DuctType ductType;
                 if (!string.IsNullOrWhiteSpace(ductTypeArg))
                 {
-                    ductType = MepHelpers.ResolveDuctType(doc, null, ductTypeArg, null, routeHasBend, out typeChosenAutomatically, out ToolResult dtErr);
+                    ductType = MepHelpers.ResolveDuctType(doc, null, ductTypeArg, null, routeHasBend, out typeChosenAutomatically, out ToolResult dtErr, size);
                     if (ductType == null) return dtErr;
                 }
                 else if (eFrom is Duct startDuct && startDuct.DuctType != null)
@@ -331,19 +321,40 @@ namespace ZG.Mcp.Revit.Tools
                 }
                 else
                 {
-                    MepShapeKind? desiredShape = size?.Shape ?? MepHelpers.MapConnectorProfile(cFrom.Shape);
-                    ductType = MepHelpers.ResolveDuctType(doc, null, null, desiredShape, routeHasBend, out typeChosenAutomatically, out ToolResult dtErr);
+                    if (connectorProfile.HasValue && explicitSize != null)
+                    {
+                        ToolResult connProfileErr = MepRoutingSelection.ValidateSizeAgainstProfile(
+                            explicitSize, connectorProfile.Value, $"{connectorProfile.Value} connector");
+                        if (connProfileErr != null) return connProfileErr;
+                    }
+
+                    MepShapeKind? desiredShape = connectorProfile ?? explicitSize?.Shape;
+                    ductType = MepHelpers.ResolveDuctType(doc, null, null, desiredShape, routeHasBend, out typeChosenAutomatically, out ToolResult dtErr, size);
                     if (ductType == null) return dtErr;
+                }
+
+                MepShapeKind? resolvedProfile = MepHelpers.MapConnectorProfile(ductType.Shape);
+                if (resolvedProfile.HasValue)
+                {
+                    ToolResult profileErr = MepRoutingSelection.ValidateSizeAgainstProfile(
+                        explicitSize ?? size, resolvedProfile.Value, RevitModellingHelpers.FormatTypeLabel(ductType));
+                    if (profileErr != null) return profileErr;
                 }
 
                 resolvedTypeProp = "ductType";
                 resolvedTypeLabel = RevitModellingHelpers.FormatTypeLabel(ductType);
                 createSeg = (p0, p1) => Duct.Create(doc, sysType.Id, ductType.Id, level.Id, p0, p1);
             }
-            else if (cFrom.Domain == Domain.DomainCableTrayConduit && eFrom is CableTray ct)
+            else if (routeDomain == MepRouteDomain.CableTray)
             {
                 domainLabel = "cable tray";
-                ElementId ctTypeId = ct.GetTypeId();
+                ElementId ctTypeId = (eFrom as CableTray)?.GetTypeId() ?? (eTo as CableTray)?.GetTypeId() ?? ElementId.InvalidElementId;
+                if (!RevitCompat.IsValidId(ctTypeId))
+                {
+                    CableTrayType ctType = RevitModellingHelpers.ResolveElementType<CableTrayType>(doc, null, null, null, out ToolResult ctErr);
+                    if (ctType == null) return ctErr;
+                    ctTypeId = ctType.Id;
+                }
                 createSeg = (p0, p1) => CableTray.Create(doc, ctTypeId, p0, p1, level.Id);
             }
             else
@@ -356,8 +367,44 @@ namespace ZG.Mcp.Revit.Tools
                 createSeg = (p0, p1) => Conduit.Create(doc, cType.Id, p0, p1, level.Id);
             }
 
+            // Collect nearby obstacle bounding boxes inside the search corridor (excluding endpoints).
+            List<BboxMm> obstacles = CollectCorridorObstacles(doc, startMm, endMm, clearanceMm + 500.0, fromId.Value, toId.Value);
+
+            // Final plan uses resolved size and both endpoint connector directions for elbow takeoff checks.
+            if (!MepMath.TryPlanOrthogonalRoute(
+                startMm,
+                endMm,
+                order,
+                clearanceMm,
+                obstacles,
+                out OrthogonalRoutePlan plan,
+                out string planErr,
+                size: size,
+                startDirection: startDir,
+                endDirection: endDir))
+            {
+                bool isObstacleError = planErr != null && planErr.IndexOf("collide", StringComparison.OrdinalIgnoreCase) >= 0;
+                return isObstacleError
+                    ? ToolResult.Error("NO_CLEAR_ROUTE", planErr, "Try switching 'order' between xy_first and z_first, reducing clearanceMm, or routing manually with create_pipes/create_ducts.")
+                    : ToolResult.Error("INVALID_GEOMETRY", planErr, "Check endpoint spacing or connect close ends directly with connect_elements.");
+            }
+
+            if (!MepMath.TryAnalyzeRoutePolyline(plan.PointsMm, null, out RouteAnalysisResult analysis, out string routeErr))
+                return ToolResult.Error("INVALID_GEOMETRY", routeErr, "Check endpoint connector spacing.");
+
+            var plannedPointsArr = new JArray(plan.PointsMm.Select(p => new JArray(p.ToArray())));
+            int fromConnId = cFrom.Id;
+            int toConnId = cTo.Id;
+            XYZ fromOriginFeet = cFrom.Origin;
+            XYZ toOriginFeet = cTo.Origin;
+
             return RevitTransactionHelper.RunWrite(doc, $"ZG: route {domainLabel} between {fromId.Value} and {toId.Value}", dryRun, warnings =>
             {
+                foreach (string pw in plan.Warnings)
+                {
+                    if (!warnings.Contains(pw)) warnings.Add(pw);
+                }
+
                 var segments = new List<MEPCurve>(analysis.Legs.Count);
                 var segmentIds = new JArray();
                 var fittingIds = new JArray();
@@ -379,9 +426,54 @@ namespace ZG.Mcp.Revit.Tools
                     fittingIds.Add(RevitCompat.GetIdValue(elb.Id));
                 }
 
-                // Best-effort connect start & end legs in isolated SubTransactions so a failed end never spoils the route
-                EndConnectStatus startConn = TryConnectLegEnd(doc, cFrom, segments[0], "start", fromId.Value, fittingIds, warnings);
-                EndConnectStatus endConn = TryConnectLegEnd(doc, cTo, segments[segments.Count - 1], "end", toId.Value, fittingIds, warnings);
+                // Identify target route-leg connector IDs before attempting endpoint joins.
+                MEPCurve firstSeg = segments[0];
+                MEPCurve lastSeg = segments[segments.Count - 1];
+                int? startLegConnId = FindClosestOpenConnectorId(firstSeg, fromOriginFeet, excludeConnectorId: null);
+                int? endLegConnId = FindClosestOpenConnectorId(
+                    lastSeg,
+                    toOriginFeet,
+                    excludeConnectorId: segments.Count == 1 ? startLegConnId : null);
+
+                // Best-effort connect both ends in isolated SubTransactions, checking commit status.
+                EndConnectAttempt startAttempt = TryConnectLegEnd(doc, eFrom, fromConnId, firstSeg, startLegConnId);
+                EndConnectAttempt endAttempt = TryConnectLegEnd(doc, eTo, toConnId, lastSeg, endLegConnId);
+
+                // Regenerate and re-acquire connectors after BOTH connection attempts so reported truth reflects final state.
+                doc.Regenerate();
+
+                EndpointConnectorSnapshot finalFrom = BuildConnectorSnapshot(doc, eFrom.Id, fromConnId);
+                EndpointConnectorSnapshot finalStartLeg = startLegConnId.HasValue
+                    ? BuildConnectorSnapshot(doc, firstSeg.Id, startLegConnId.Value)
+                    : null;
+                long? validStartFitId = startAttempt.Committed && startAttempt.NewFittingId.HasValue &&
+                                        doc.GetElement(RevitCompat.CreateElementId(startAttempt.NewFittingId.Value)) != null
+                    ? startAttempt.NewFittingId
+                    : null;
+
+                EndpointConnectorSnapshot finalTo = BuildConnectorSnapshot(doc, eTo.Id, toConnId);
+                EndpointConnectorSnapshot finalEndLeg = endLegConnId.HasValue
+                    ? BuildConnectorSnapshot(doc, lastSeg.Id, endLegConnId.Value)
+                    : null;
+                long? validEndFitId = endAttempt.Committed && endAttempt.NewFittingId.HasValue &&
+                                      doc.GetElement(RevitCompat.CreateElementId(endAttempt.NewFittingId.Value)) != null
+                    ? endAttempt.NewFittingId
+                    : null;
+
+                EndpointTruthResult startTruth = EndpointTruthEvaluator.Evaluate(
+                    finalFrom, finalStartLeg, validStartFitId, startAttempt.Committed, "start", fromId.Value, startAttempt.FailReason);
+                EndpointTruthResult endTruth = EndpointTruthEvaluator.Evaluate(
+                    finalTo, finalEndLeg, validEndFitId, endAttempt.Committed, "end", toId.Value, endAttempt.FailReason);
+
+                if (startTruth.Connected && validStartFitId.HasValue)
+                    fittingIds.Add(validStartFitId.Value);
+                if (endTruth.Connected && validEndFitId.HasValue)
+                    fittingIds.Add(validEndFitId.Value);
+
+                if (!string.IsNullOrWhiteSpace(startTruth.Warning))
+                    warnings.Add(startTruth.Warning);
+                if (!string.IsNullOrWhiteSpace(endTruth.Warning))
+                    warnings.Add(endTruth.Warning);
 
                 var data = new JObject
                 {
@@ -395,10 +487,10 @@ namespace ZG.Mcp.Revit.Tools
                     ["ids"] = new JArray(segmentIds.Concat(fittingIds)),
                     ["totalLengthMm"] = plan.TotalLengthMm,
                     ["obstaclesChecked"] = obstacles.Count,
-                    ["startConnected"] = startConn.Connected,
-                    ["endConnected"] = endConn.Connected,
-                    ["startGapMm"] = startConn.GapMm,
-                    ["endGapMm"] = endConn.GapMm
+                    ["startConnected"] = startTruth.Connected,
+                    ["endConnected"] = endTruth.Connected,
+                    ["startGapMm"] = startTruth.GapMm.HasValue ? (JToken)startTruth.GapMm.Value : JValue.CreateNull(),
+                    ["endGapMm"] = endTruth.GapMm.HasValue ? (JToken)endTruth.GapMm.Value : JValue.CreateNull()
                 };
                 if (resolvedTypeProp != null)
                 {
@@ -513,14 +605,40 @@ namespace ZG.Mcp.Revit.Tools
             return obstacles;
         }
 
+        private static MepRouteDomain ClassifyRouteDomain(Domain domain, Element eFrom, Element eTo)
+        {
+            if (domain == Domain.DomainPiping) return MepRouteDomain.Piping;
+            if (domain == Domain.DomainHvac) return MepRouteDomain.Hvac;
+            if (domain == Domain.DomainCableTrayConduit)
+                return (eFrom is CableTray || eTo is CableTray) ? MepRouteDomain.CableTray : MepRouteDomain.Conduit;
+            return MepRouteDomain.Other;
+        }
+
+        private static Vec3Mm? TryGetConnectorDirection(Connector c)
+        {
+            if (c == null) return null;
+            try
+            {
+                XYZ dir = c.CoordinateSystem?.BasisZ;
+                if (dir == null) return null;
+                return new Vec3Mm(dir.X, dir.Y, dir.Z);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
         private static MepSizeSpec ExtractSizeFromConnector(Connector c)
         {
             try
             {
                 if (c.Shape == ConnectorProfileType.Round)
                     return new MepSizeSpec { Shape = MepShapeKind.Round, DiameterMm = UnitConverter.FeetToMm(c.Radius * 2.0, 1) };
-                if (c.Shape == ConnectorProfileType.Rectangular || c.Shape == ConnectorProfileType.Oval)
+                if (c.Shape == ConnectorProfileType.Rectangular)
                     return new MepSizeSpec { Shape = MepShapeKind.Rectangular, WidthMm = UnitConverter.FeetToMm(c.Width, 1), HeightMm = UnitConverter.FeetToMm(c.Height, 1) };
+                if (c.Shape == ConnectorProfileType.Oval)
+                    return new MepSizeSpec { Shape = MepShapeKind.Oval, WidthMm = UnitConverter.FeetToMm(c.Width, 1), HeightMm = UnitConverter.FeetToMm(c.Height, 1) };
             }
             catch { }
             return null;
@@ -546,56 +664,104 @@ namespace ZG.Mcp.Revit.Tools
             return RevitModellingHelpers.ResolveElementType<MechanicalSystemType>(doc, null, sysOverride, null, out err);
         }
 
-        private sealed class EndConnectStatus
+        private sealed class EndConnectAttempt
         {
-            public bool Connected { get; set; }
-            public double GapMm { get; set; }
+            public bool Committed { get; set; }
+            public long? NewFittingId { get; set; }
+            public string FailReason { get; set; }
         }
 
-        private static bool EndpointNeedsElbow(Connector c, RouteLegMm leg)
+        private static int? FindClosestOpenConnectorId(MEPCurve curve, XYZ targetFeet, int? excludeConnectorId)
         {
-            if (c == null || leg == null) return false;
+            Connector best = null;
+            double bestDist = double.MaxValue;
+            foreach (Connector c in MepHelpers.GetConnectors(curve))
+            {
+                if (c == null || c.IsConnected) continue;
+                if (excludeConnectorId.HasValue && c.Id == excludeConnectorId.Value) continue;
+                double d = c.Origin.DistanceTo(targetFeet);
+                if (d < bestDist)
+                {
+                    bestDist = d;
+                    best = c;
+                }
+            }
+            return best?.Id;
+        }
+
+        private static Connector FindConnectorById(Element el, int connectorId)
+        {
+            if (el == null) return null;
+            foreach (Connector c in MepHelpers.GetConnectors(el))
+            {
+                if (c != null && c.Id == connectorId)
+                    return c;
+            }
+            return null;
+        }
+
+        private static EndpointConnectorSnapshot BuildConnectorSnapshot(Document doc, ElementId ownerId, int connectorId)
+        {
+            Element owner = doc.GetElement(ownerId);
+            Connector c = FindConnectorById(owner, connectorId);
+            if (c == null) return null;
+
+            long ownerLongId = RevitCompat.GetIdValue(ownerId);
+            var pointMm = new Vec3Mm(
+                UnitConverter.FeetToMm(c.Origin.X, 4),
+                UnitConverter.FeetToMm(c.Origin.Y, 4),
+                UnitConverter.FeetToMm(c.Origin.Z, 4));
+
+            var peers = new List<EndpointConnectorPeer>();
             try
             {
-                XYZ dir = c.CoordinateSystem?.BasisZ;
-                if (dir == null) return false;
-                double dx = leg.End.X - leg.Start.X;
-                double dy = leg.End.Y - leg.Start.Y;
-                double dz = leg.End.Z - leg.Start.Z;
-                double len = Math.Sqrt(dx * dx + dy * dy + dz * dz);
-                if (len < 1e-6) return false;
-                double dot = Math.Abs((dir.X * dx + dir.Y * dy + dir.Z * dz) / len);
-                return dot < 0.98;
+                if (c.IsConnected && c.AllRefs != null)
+                {
+                    foreach (Connector other in c.AllRefs)
+                    {
+                        if (other?.Owner == null || other.Owner is MEPSystem) continue;
+                        long otherOwnerId = RevitCompat.GetIdValue(other.Owner.Id);
+                        if (otherOwnerId == ownerLongId && other.Id == c.Id) continue;
+
+                        peers.Add(new EndpointConnectorPeer(
+                            otherOwnerId,
+                            other.Id,
+                            new Vec3Mm(
+                                UnitConverter.FeetToMm(other.Origin.X, 4),
+                                UnitConverter.FeetToMm(other.Origin.Y, 4),
+                                UnitConverter.FeetToMm(other.Origin.Z, 4))));
+                    }
+                }
             }
-            catch
-            {
-                return false;
-            }
+            catch { }
+
+            return new EndpointConnectorSnapshot(ownerLongId, c.Id, pointMm, peers);
         }
 
-        private static EndConnectStatus TryConnectLegEnd(
+        private static EndConnectAttempt TryConnectLegEnd(
             Document doc,
-            Connector existingEnd,
+            Element existingElement,
+            int existingConnectorId,
             MEPCurve newLeg,
-            string endLabel,
-            long endElementId,
-            JArray fittingIds,
-            List<string> warnings)
+            int? legConnectorId)
         {
-            Connector legEnd = MepHelpers.FindClosestConnector(newLeg, existingEnd.Origin, openOnly: true);
-            if (legEnd == null)
-            {
-                warnings.Add($"Route {endLabel} endpoint (element {endElementId}) was not connected: no open connector found on route leg.");
-                return new EndConnectStatus { Connected = false, GapMm = -1.0 };
-            }
+            if (!legConnectorId.HasValue)
+                return new EndConnectAttempt { Committed = false, FailReason = "no open connector found on route leg" };
 
-            double preGapMm = Math.Round(UnitConverter.FeetToMm(existingEnd.Origin.DistanceTo(legEnd.Origin), 2), 2);
-            string failReason = null;
-            bool connected = false;
+            Connector existingEnd = FindConnectorById(existingElement, existingConnectorId);
+            Connector legEnd = FindConnectorById(newLeg, legConnectorId.Value);
+            if (existingEnd == null || legEnd == null)
+                return new EndConnectAttempt { Committed = false, FailReason = "endpoint connector not found" };
+
+            if (existingEnd.IsConnected || legEnd.IsConnected)
+                return new EndConnectAttempt { Committed = false, FailReason = "connector is already connected" };
 
             using (var st = new SubTransaction(doc))
             {
-                st.Start();
+                TransactionStatus startStatus = st.Start();
+                if (startStatus != TransactionStatus.Started)
+                    return new EndConnectAttempt { Committed = false, FailReason = $"SubTransaction failed to start (status: {startStatus})" };
+
                 try
                 {
                     double dot = existingEnd.CoordinateSystem.BasisZ.DotProduct(legEnd.CoordinateSystem.BasisZ);
@@ -607,37 +773,33 @@ namespace ZG.Mcp.Revit.Tools
                     else
                     {
                         fit = doc.Create.NewElbowFitting(existingEnd, legEnd);
+                        if (fit == null)
+                        {
+                            st.RollBack();
+                            return new EndConnectAttempt { Committed = false, FailReason = "Revit returned null elbow fitting" };
+                        }
                     }
 
-                    if (existingEnd.IsConnected && legEnd.IsConnected)
+                    long? fitId = fit != null ? (long?)RevitCompat.GetIdValue(fit.Id) : null;
+                    TransactionStatus commitStatus = st.Commit();
+                    if (commitStatus != TransactionStatus.Committed)
                     {
-                        st.Commit();
-                        connected = true;
-                        if (fit != null)
-                            fittingIds.Add(RevitCompat.GetIdValue(fit.Id));
+                        return new EndConnectAttempt
+                        {
+                            Committed = false,
+                            FailReason = $"SubTransaction commit returned {commitStatus}"
+                        };
                     }
-                    else
-                    {
-                        st.RollBack();
-                        failReason = "connectors did not join";
-                    }
+
+                    return new EndConnectAttempt { Committed = true, NewFittingId = fitId };
                 }
                 catch (Exception ex)
                 {
                     if (st.GetStatus() == TransactionStatus.Started)
                         st.RollBack();
-                    failReason = ex.Message;
+                    return new EndConnectAttempt { Committed = false, FailReason = ex.Message };
                 }
             }
-
-            if (connected)
-                return new EndConnectStatus { Connected = true, GapMm = 0.0 };
-
-            double postGapMm = Math.Round(UnitConverter.FeetToMm(existingEnd.Origin.DistanceTo(legEnd.Origin), 2), 2);
-            double reportedGap = postGapMm > 0 ? postGapMm : preGapMm;
-            string detail = string.IsNullOrWhiteSpace(failReason) ? string.Empty : $" ({failReason})";
-            warnings.Add($"Route {endLabel} endpoint (element {endElementId}) was not connected; gap is {reportedGap} mm{detail}.");
-            return new EndConnectStatus { Connected = false, GapMm = reportedGap };
         }
     }
 }
