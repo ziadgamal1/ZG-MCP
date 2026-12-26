@@ -22,9 +22,36 @@ namespace ZG.Mcp.Revit.Tools
             Func<DateTime?> getServerStartedUtc)
         {
             registry.Register(BuildRevitStatus(dispatcher, getPermission, getServerStartedUtc));
+            registry.Register(BuildGetOperation(dispatcher));
             registry.Register(BuildModelSummary(dispatcher));
             registry.Register(BuildFindElements(dispatcher));
             registry.Register(BuildGetElement(dispatcher));
+        }
+
+        private static ToolDefinition BuildGetOperation(RevitDispatcher dispatcher)
+        {
+            var schema = new JObject
+            {
+                ["type"] = "object",
+                ["properties"] = new JObject
+                {
+                    ["operationId"] = new JObject
+                    {
+                        ["type"] = "string",
+                        ["description"] = "The operationId returned by a STILL_RUNNING timeout error."
+                    }
+                },
+                ["required"] = new JArray("operationId"),
+                ["additionalProperties"] = false
+            };
+
+            return new ToolDefinition(
+                name: "get_operation",
+                description: "Check status or fetch the final result of a timed-out STILL_RUNNING operation without waiting on Revit's API thread. Example: {\"operationId\":\"a1b2c3d4e5f6\"}",
+                inputSchema: schema,
+                requiredPermission: PermissionProfile.ReadOnly,
+                handler: (args, ctx) => System.Threading.Tasks.Task.FromResult(
+                    dispatcher.GetOperationStatus(args?["operationId"]?.Value<string>())));
         }
 
         private static ToolDefinition BuildRevitStatus(
@@ -58,7 +85,7 @@ namespace ZG.Mcp.Revit.Tools
                         {
                             ["title"] = d.Title,
                             ["path"] = string.IsNullOrEmpty(d.PathName) ? null : d.PathName,
-                            ["isActive"] = activeDoc != null && ReferenceEquals(d, activeDoc),
+                            ["isActive"] = activeDoc != null && d.Equals(activeDoc),
                             ["isFamilyDocument"] = d.IsFamilyDocument,
                             ["isWorkshared"] = d.IsWorkshared,
                             ["isModified"] = d.IsModified
@@ -388,7 +415,7 @@ namespace ZG.Mcp.Revit.Tools
                     if (inActiveView)
                     {
                         View activeView = uiApp.ActiveUIDocument?.ActiveView;
-                        if (activeView == null || !ReferenceEquals(activeView.Document, doc))
+                        if (activeView == null || activeView.Document == null || !activeView.Document.Equals(doc))
                         {
                             return ToolResult.Error(
                                 "NO_ACTIVE_VIEW",

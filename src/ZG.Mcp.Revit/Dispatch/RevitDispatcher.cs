@@ -1,15 +1,18 @@
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using Autodesk.Revit.UI;
+using Autodesk.Revit.UI.Events;
 using ZG.Mcp.Core;
 
 namespace ZG.Mcp.Revit.Dispatch
 {
     /// <summary>
-    /// Marshals every tool invocation onto Revit's API thread through a single ExternalEvent queue.
-    /// Never call the Revit API off this dispatcher.
+    /// Marshals every tool invocation onto Revit's API thread through a single ExternalEvent queue,
+    /// tracks timed-out still-running operations without double-execution races, and dismisses
+    /// non-failure Revit dialogs only while a tool is actively executing.
     /// </summary>
     public sealed class RevitDispatcher : IExternalEventHandler
     {
@@ -17,13 +20,16 @@ namespace ZG.Mcp.Revit.Dispatch
 
         private sealed class WorkItem
         {
+            public string OperationId;
             public Func<UIApplication, ToolResult> Action;
             public TaskCompletionSource<ToolResult> Completion;
-            public volatile bool Cancelled;
+            public WorkItemStateMachine State = new WorkItemStateMachine();
         }
 
         private readonly ConcurrentQueue<WorkItem> _queue = new ConcurrentQueue<WorkItem>();
+        private readonly OperationTracker _operations = new OperationTracker();
         private ExternalEvent _externalEvent;
+        private volatile List<string> _activeDialogWarnings;
 
         public bool IsInitialized => _externalEvent != null;
 
@@ -36,6 +42,39 @@ namespace ZG.Mcp.Revit.Dispatch
             {
                 _externalEvent = ExternalEvent.Create(this);
             }
+        }
+
+        /// <summary>
+        /// Returns status/result of a previously timed-out operation without waiting on the Revit thread.
+        /// </summary>
+        public ToolResult GetOperationStatus(string operationId)
+        {
+            return _operations.BuildGetOperationResult(operationId);
+        }
+
+        /// <summary>
+        /// Subscribed to UIControlledApplication.DialogBoxShowing.
+        /// Dismisses dialogs ONLY while a tool is executing on the Revit thread; user dialogs are untouched.
+        /// </summary>
+        public void OnDialogBoxShowing(object sender, DialogBoxShowingEventArgs e)
+        {
+            List<string> sink = _activeDialogWarnings;
+            if (sink == null || e == null)
+                return;
+
+            string dialogId = e.DialogId ?? string.Empty;
+            string text = string.Empty;
+            if (e is TaskDialogShowingEventArgs td)
+                text = td.Message ?? string.Empty;
+            else if (e is MessageBoxShowingEventArgs mb)
+                text = mb.Message ?? string.Empty;
+
+            if (!e.OverrideResult((int)TaskDialogResult.Cancel))
+            {
+                e.OverrideResult((int)TaskDialogResult.Close);
+            }
+
+            sink.Add(RevitFailureHelper.FormatDialogWarning(dialogId, text));
         }
 
         public async Task<ToolResult> ExecuteOnRevitThreadAsync(
@@ -54,6 +93,7 @@ namespace ZG.Mcp.Revit.Dispatch
 
             var item = new WorkItem
             {
+                OperationId = OperationTracker.NewOperationId(),
                 Action = work,
                 Completion = new TaskCompletionSource<ToolResult>(TaskCreationOptions.RunContinuationsAsynchronously)
             };
@@ -61,13 +101,12 @@ namespace ZG.Mcp.Revit.Dispatch
             _queue.Enqueue(item);
 
             ExternalEventRequest req = _externalEvent.Raise();
-            if (req == ExternalEventRequest.Denied)
+            if (req == ExternalEventRequest.Denied && item.State.TryCancel())
             {
-                item.Cancelled = true;
                 return ToolResult.Error(
                     "REVIT_BUSY",
-                    "Revit denied the external event request.",
-                    "Revit is in a modal dialog or editing mode; finish it and retry.");
+                    "Revit denied the external event request; nothing was executed.",
+                    "Nothing was executed; Revit is in a modal dialog or editing mode. Finish it and retry.");
             }
 
             TimeSpan effectiveTimeout = timeout ?? DefaultTimeout;
@@ -81,19 +120,43 @@ namespace ZG.Mcp.Revit.Dispatch
                     return await item.Completion.Task.ConfigureAwait(false);
                 }
 
-                item.Cancelled = true;
-                if (cancellationToken.IsCancellationRequested)
+                // Atomic compare-exchange decides whether the work never started (Cancelled) or is Running.
+                if (item.State.TryCancel())
                 {
-                    return ToolResult.Error(
-                        "CANCELLED",
-                        "Request was cancelled before Revit completed it.",
-                        "Retry the tool call.");
+                    if (cancellationToken.IsCancellationRequested)
+                    {
+                        return ToolResult.Error(
+                            "CANCELLED",
+                            "Request was cancelled before Revit started it; nothing was executed.",
+                            "Nothing was executed; safe to retry.");
+                    }
+
+                    return OperationTracker.BuildQueuedTimeoutError((int)effectiveTimeout.TotalSeconds);
                 }
 
-                return ToolResult.Error(
-                    "REVIT_BUSY",
-                    $"Revit did not respond within {(int)effectiveTimeout.TotalSeconds} seconds.",
-                    "Revit is in a modal dialog or editing mode; finish it and retry.");
+                // Work already transitioned to Running (or finished in the instant after WhenAny).
+                if (item.Completion.Task.IsCompleted)
+                {
+                    return await item.Completion.Task.ConfigureAwait(false);
+                }
+
+                _operations.RegisterRunning(item.OperationId);
+                _ = item.Completion.Task.ContinueWith(
+                    t =>
+                    {
+                        ToolResult finalRes = t.Status == TaskStatus.RanToCompletion
+                            ? t.Result
+                            : ToolResult.Error(
+                                "TOOL_ERROR",
+                                t.Exception?.GetBaseException().Message ?? "Operation failed.",
+                                "Check the Revit Activity Log.");
+                        _operations.Complete(item.OperationId, finalRes);
+                    },
+                    CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+
+                return OperationTracker.BuildStillRunningError(item.OperationId, (int)effectiveTimeout.TotalSeconds);
             }
         }
 
@@ -101,20 +164,37 @@ namespace ZG.Mcp.Revit.Dispatch
         {
             while (_queue.TryDequeue(out WorkItem item))
             {
-                if (item.Cancelled)
+                if (!item.State.TryStart())
                     continue;
 
+                var dialogWarnings = new List<string>();
+                ToolResult result;
+                _activeDialogWarnings = dialogWarnings;
                 try
                 {
-                    ToolResult result = item.Action(app);
-                    item.Completion.TrySetResult(
-                        result ?? ToolResult.Error("TOOL_ERROR", "Tool returned null.", "Check the Revit Activity Log."));
+                    result = item.Action(app)
+                        ?? ToolResult.Error("TOOL_ERROR", "Tool returned null.", "Check the Revit Activity Log.");
                 }
                 catch (Exception ex)
                 {
-                    item.Completion.TrySetResult(
-                        ToolResult.Error("TOOL_ERROR", ex.Message, "Check tool arguments or the Revit Activity Log."));
+                    result = ToolResult.Error("TOOL_ERROR", ex.Message, "Check tool arguments or the Revit Activity Log.");
                 }
+                finally
+                {
+                    _activeDialogWarnings = null;
+                }
+
+                if (dialogWarnings.Count > 0 && result.IsOk)
+                {
+                    foreach (string w in dialogWarnings)
+                    {
+                        if (!result.Warnings.Contains(w))
+                            result.Warnings.Add(w);
+                    }
+                }
+
+                item.State.TryComplete();
+                item.Completion.TrySetResult(result);
             }
         }
 

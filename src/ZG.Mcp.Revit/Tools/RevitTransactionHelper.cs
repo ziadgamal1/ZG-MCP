@@ -10,36 +10,98 @@ namespace ZG.Mcp.Revit.Tools
 {
     /// <summary>
     /// Runs Revit document writes inside a single named undo transaction, capturing Revit warnings
-    /// via IFailuresPreprocessor and supporting dry_run (execute + rollback).
+    /// and errors via IFailuresPreprocessor so Revit never freezes on a modal failure dialog.
+    /// Dry runs execute and commit inside a rolled-back TransactionGroup so Revit runs full failure checks.
     /// </summary>
     internal static class RevitTransactionHelper
     {
-        private sealed class WarningCollector : IFailuresPreprocessor
+        private sealed class FailureCollector : IFailuresPreprocessor
         {
             public List<string> Warnings { get; } = new List<string>();
+            public List<CapturedFailure> Errors { get; } = new List<CapturedFailure>();
 
             public FailureProcessingResult PreprocessFailures(FailuresAccessor failuresAccessor)
             {
                 IList<FailureMessageAccessor> failures = failuresAccessor.GetFailureMessages();
+                bool hasError = false;
+
                 foreach (FailureMessageAccessor f in failures)
                 {
-                    if (f.GetSeverity() == FailureSeverity.Warning)
+                    FailureSeverity severity = f.GetSeverity();
+                    string text = f.GetDescriptionText();
+                    ICollection<ElementId> idColl = f.GetFailingElementIds();
+                    long[] ids = idColl != null && idColl.Count > 0
+                        ? idColl.Select(RevitCompat.GetIdValue).ToArray()
+                        : Array.Empty<long>();
+
+                    if (severity == FailureSeverity.Warning)
                     {
-                        string text = f.GetDescriptionText();
-                        ICollection<ElementId> ids = f.GetFailingElementIds();
-                        if (ids != null && ids.Count > 0)
-                        {
-                            string idList = string.Join(", ", ids.Take(6).Select(RevitCompat.GetIdValue));
-                            if (ids.Count > 6) idList += $" (+{ids.Count - 6} more)";
-                            Warnings.Add($"{text} [elements: {idList}]");
-                        }
-                        else if (!string.IsNullOrWhiteSpace(text))
-                        {
-                            Warnings.Add(text);
-                        }
+                        if (!string.IsNullOrWhiteSpace(text) || ids.Length > 0)
+                            Warnings.Add(RevitFailureHelper.FormatFailure(text, ids));
+                        failuresAccessor.DeleteWarning(f);
+                    }
+                    else if (severity == FailureSeverity.Error || severity == FailureSeverity.DocumentCorruption)
+                    {
+                        Errors.Add(new CapturedFailure(isError: true, text, ids));
+                        hasError = true;
                     }
                 }
-                return FailureProcessingResult.Continue;
+
+                return hasError
+                    ? FailureProcessingResult.ProceedWithRollBack
+                    : FailureProcessingResult.Continue;
+            }
+        }
+
+        /// <summary>
+        /// Single shared entry point for creating and starting a Revit Transaction with non-modal
+        /// failure preprocessing. No other file in ZG.Mcp.Revit may construct a raw Transaction.
+        /// </summary>
+        private static Transaction StartConfiguredTransaction(Document doc, string transactionName, FailureCollector collector)
+        {
+            var tx = new Transaction(doc, transactionName);
+            tx.Start();
+            FailureHandlingOptions fho = tx.GetFailureHandlingOptions();
+            fho.SetFailuresPreprocessor(collector);
+            fho.SetForcedModalHandling(false);
+            fho.SetClearAfterRollback(true);
+            tx.SetFailureHandlingOptions(fho);
+            return tx;
+        }
+
+        /// <summary>
+        /// Executes temporary graphics or export work inside a failure-protected transaction
+        /// that is always rolled back (even on exceptions).
+        /// </summary>
+        public static void RunRolledBack(
+            Document doc,
+            string transactionName,
+            Action<List<string>> action,
+            List<string> warningsOut = null)
+        {
+            var collector = new FailureCollector();
+            var localWarnings = warningsOut ?? new List<string>();
+
+            using (Transaction tx = StartConfiguredTransaction(doc, transactionName, collector))
+            {
+                try
+                {
+                    action(localWarnings);
+                }
+                finally
+                {
+                    if (tx.GetStatus() == TransactionStatus.Started)
+                        tx.RollBack();
+                }
+            }
+
+            if (warningsOut != null)
+            {
+                foreach (string w in collector.Warnings)
+                {
+                    if (!warningsOut.Contains(w))
+                        warningsOut.Add(w);
+                }
             }
         }
 
@@ -49,18 +111,38 @@ namespace ZG.Mcp.Revit.Tools
             bool dryRun,
             Func<List<string>, ToolResult> action)
         {
-            var collector = new WarningCollector();
+            if (dryRun)
+            {
+                using (var tg = new TransactionGroup(doc, transactionName + " (dry run)"))
+                {
+                    tg.Start();
+                    try
+                    {
+                        return ExecuteWriteTransaction(doc, transactionName, dryRun: true, action);
+                    }
+                    finally
+                    {
+                        if (tg.GetStatus() == TransactionStatus.Started)
+                            tg.RollBack();
+                    }
+                }
+            }
+
+            return ExecuteWriteTransaction(doc, transactionName, dryRun: false, action);
+        }
+
+        private static ToolResult ExecuteWriteTransaction(
+            Document doc,
+            string transactionName,
+            bool dryRun,
+            Func<List<string>, ToolResult> action)
+        {
+            var collector = new FailureCollector();
             var toolWarnings = new List<string>();
             ToolResult result;
 
-            using (var tx = new Transaction(doc, transactionName))
+            using (Transaction tx = StartConfiguredTransaction(doc, transactionName, collector))
             {
-                tx.Start();
-                FailureHandlingOptions fho = tx.GetFailureHandlingOptions();
-                fho.SetFailuresPreprocessor(collector);
-                fho.SetClearAfterRollback(true);
-                tx.SetFailureHandlingOptions(fho);
-
                 try
                 {
                     result = action(toolWarnings);
@@ -79,7 +161,7 @@ namespace ZG.Mcp.Revit.Tools
                     return ToolResult.Error("TOOL_ERROR", "Write tool returned null result.", "Check Activity Log.");
                 }
 
-                if (!result.IsOk || dryRun)
+                if (!result.IsOk)
                 {
                     if (tx.GetStatus() == TransactionStatus.Started)
                         tx.RollBack();
@@ -89,13 +171,11 @@ namespace ZG.Mcp.Revit.Tools
                     TransactionStatus status = tx.Commit();
                     if (status != TransactionStatus.Committed)
                     {
-                        string warnDetail = collector.Warnings.Count > 0
-                            ? " Warnings: " + string.Join("; ", collector.Warnings)
-                            : string.Empty;
-                        return ToolResult.Error(
-                            "TRANSACTION_FAILED",
-                            $"Revit did not commit '{transactionName}' (status: {status}).{warnDetail}",
-                            "Resolve the Revit failure/constraint and retry.");
+                        return RevitFailureHelper.BuildCommitFailureResult(
+                            transactionName,
+                            status.ToString(),
+                            collector.Errors,
+                            collector.Warnings);
                     }
                 }
             }
@@ -103,7 +183,6 @@ namespace ZG.Mcp.Revit.Tools
             if (!result.IsOk)
                 return result;
 
-            // Merge tool warnings + Revit FailurePreprocessor warnings.
             var mergedWarnings = new List<string>(result.Warnings);
             foreach (string w in toolWarnings)
             {

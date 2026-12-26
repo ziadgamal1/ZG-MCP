@@ -55,10 +55,6 @@ namespace ZG.Mcp.Revit.Tools
                 doc, args?["systemTypeId"]?.Value<long?>(), args?["systemType"]?.Value<string>(), null, out ToolResult sysErr);
             if (sysType == null) return sysErr;
 
-            PipeType pipeType = RevitModellingHelpers.ResolveElementType<PipeType>(
-                doc, args?["pipeTypeId"]?.Value<long?>(), args?["pipeType"]?.Value<string>(), null, out ToolResult ptErr);
-            if (pipeType == null) return ptErr;
-
             if (!MepHelpers.TryResolveSizeArgs(args, allowRect: false, requireSize: false, out MepSizeSpec size, out ToolResult sizeErr))
                 return sizeErr;
 
@@ -75,6 +71,11 @@ namespace ZG.Mcp.Revit.Tools
             if (!RevitModellingHelpers.CheckBatchLimit(analysis.Legs.Count, "pipe legs", out ToolResult batchErr))
                 return batchErr;
 
+            bool routeHasBend = analysis.Bends.Any(b => b.TurnAngleDeg > 0.5);
+            PipeType pipeType = MepHelpers.ResolvePipeType(
+                doc, args?["pipeTypeId"]?.Value<long?>(), args?["pipeType"]?.Value<string>(), routeHasBend, out bool typeChosenAutomatically, out ToolResult ptErr);
+            if (pipeType == null) return ptErr;
+
             bool dryRun = args?["dry_run"]?.Value<bool?>() ?? false;
             return BuildMepRoute(
                 doc,
@@ -87,7 +88,8 @@ namespace ZG.Mcp.Revit.Tools
                 new JObject
                 {
                     ["systemType"] = sysType.Name,
-                    ["pipeType"] = pipeType.Name,
+                    ["pipeType"] = RevitModellingHelpers.FormatTypeLabel(pipeType),
+                    ["typeChosenAutomatically"] = typeChosenAutomatically,
                     ["level"] = level.Name,
                     ["slopePermille"] = slopePermille
                 });
@@ -114,26 +116,21 @@ namespace ZG.Mcp.Revit.Tools
             if (!MepHelpers.TryResolveSizeArgs(args, allowRect: true, requireSize: false, out MepSizeSpec size, out ToolResult sizeErr))
                 return sizeErr;
 
-            string ductTypeName = args?["ductType"]?.Value<string>();
-            long? ductTypeId = args?["ductTypeId"]?.Value<long?>();
-            Func<DuctType, bool> shapePred = null;
-            if (!ductTypeId.HasValue && string.IsNullOrWhiteSpace(ductTypeName) && size != null)
-            {
-                ConnectorProfileType want = size.Shape == MepShapeKind.Round ? ConnectorProfileType.Round : ConnectorProfileType.Rectangular;
-                shapePred = dt => dt.Shape == want;
-            }
-
-            DuctType ductType = RevitModellingHelpers.ResolveElementType<DuctType>(doc, ductTypeId, ductTypeName, null, out ToolResult dtErr, shapePred);
-            if (ductType == null && shapePred != null)
-                ductType = RevitModellingHelpers.ResolveElementType<DuctType>(doc, null, null, null, out dtErr);
-            if (ductType == null) return dtErr;
-
             List<Vec3Mm> positioned = MepHelpers.ApplyOptionalLevelOffset(rawPts, level, args?["offsetMm"]?.Value<double?>());
             if (!MepMath.TryAnalyzeRoutePolyline(positioned, null, out RouteAnalysisResult analysis, out string routeErr))
                 return ToolResult.Error("INVALID_GEOMETRY", routeErr, "Provide >=2 distinct points (>= 1.2 mm per leg, no 180° hairpin turns).");
 
             if (!RevitModellingHelpers.CheckBatchLimit(analysis.Legs.Count, "duct legs", out ToolResult batchErr))
                 return batchErr;
+
+            string ductTypeName = args?["ductType"]?.Value<string>();
+            long? ductTypeId = args?["ductTypeId"]?.Value<long?>();
+            bool routeHasBend = analysis.Bends.Any(b => b.TurnAngleDeg > 0.5);
+            MepShapeKind? desiredShape = size?.Shape;
+
+            DuctType ductType = MepHelpers.ResolveDuctType(
+                doc, ductTypeId, ductTypeName, desiredShape, routeHasBend, out bool typeChosenAutomatically, out ToolResult dtErr);
+            if (ductType == null) return dtErr;
 
             bool dryRun = args?["dry_run"]?.Value<bool?>() ?? false;
             return BuildMepRoute(
@@ -147,7 +144,8 @@ namespace ZG.Mcp.Revit.Tools
                 new JObject
                 {
                     ["systemType"] = sysType.Name,
-                    ["ductType"] = ductType.Name,
+                    ["ductType"] = RevitModellingHelpers.FormatTypeLabel(ductType),
+                    ["typeChosenAutomatically"] = typeChosenAutomatically,
                     ["level"] = level.Name
                 });
         }

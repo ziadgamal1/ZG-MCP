@@ -8,7 +8,8 @@ namespace ZG.Mcp.Core
     public enum MepShapeKind
     {
         Round,
-        Rectangular
+        Rectangular,
+        Oval
     }
 
     public sealed class MepSizeSpec
@@ -64,6 +65,8 @@ namespace ZG.Mcp.Core
         public int LegCount => Math.Max(0, PointsMm.Count - 1);
         public double TotalLengthMm { get; set; }
         public string Strategy { get; set; }
+        public double StartGapMm { get; set; }
+        public double EndGapMm { get; set; }
     }
 
     public sealed class SupportSpacingRule
@@ -108,8 +111,21 @@ namespace ZG.Mcp.Core
             new SupportSpacingRule { MaxSizeMm = double.MaxValue, SpacingMm = 1500 }
         };
 
+        public const double AxisSnapThresholdMm = 25.0;
+        private const double MmPerInch = 25.4;
+
+        private enum ParsedUnitKind
+        {
+            None,
+            Mm,
+            InchQuote,
+            InchWord
+        }
+
         /// <summary>
-        /// Parses MEP size strings such as "Ø100", "DN100", "100", "100mm", "300x200", "300×200 mm".
+        /// Parses MEP size strings in mm or imperial inches, e.g. "Ø100", "DN100", "100", "100mm",
+        /// "300x200", "300×200 mm", "12\"x10\"", "12x10in", "6\"", "1/2\"", "1 1/2\"".
+        /// Bare numbers stay mm. Mixed units (e.g. "300x10\"") are rejected.
         /// </summary>
         public static bool TryParseSize(string input, out MepSizeSpec spec, out string error)
         {
@@ -122,63 +138,200 @@ namespace ZG.Mcp.Core
                 return false;
             }
 
-            string clean = input.Trim()
-                .Replace("mm", string.Empty)
-                .Replace("MM", string.Empty)
-                .Trim();
+            string raw = input.Trim();
 
-            // Rectangular WxH ("300x200", "300×200", "300*200")
+            // Rectangular WxH ("300x200", "300×200 mm", "12\"x10\"", "12x10in")
             char[] separators = { 'x', 'X', '\u00D7', '*' };
-            int sepIdx = clean.IndexOfAny(separators);
+            int sepIdx = raw.IndexOfAny(separators);
             if (sepIdx >= 0)
             {
-                string left = clean.Substring(0, sepIdx).Trim();
-                string right = clean.Substring(sepIdx + 1).Trim();
-                if (!double.TryParse(left, NumberStyles.Float, CultureInfo.InvariantCulture, out double w) ||
-                    !double.TryParse(right, NumberStyles.Float, CultureInfo.InvariantCulture, out double h) ||
-                    w <= 1.0 || h <= 1.0)
+                string leftRaw = raw.Substring(0, sepIdx).Trim();
+                string rightRaw = raw.Substring(sepIdx + 1).Trim();
+                if (rightRaw.IndexOfAny(separators) >= 0)
                 {
-                    error = $"Invalid rectangular size '{input}'. Expected e.g. '300x200'.";
+                    error = $"Invalid rectangular size '{input}'. Expected two dimensions like '300x200' or '12\"x10\"'.";
+                    return false;
+                }
+
+                ParsedUnitKind leftUnit = StripTrailingUnit(leftRaw, out string leftNum);
+                ParsedUnitKind rightUnit = StripTrailingUnit(rightRaw, out string rightNum);
+
+                bool isInch;
+                if (leftUnit == ParsedUnitKind.None && rightUnit == ParsedUnitKind.None)
+                {
+                    isInch = false;
+                }
+                else if (leftUnit == ParsedUnitKind.None && rightUnit == ParsedUnitKind.Mm)
+                {
+                    isInch = false; // e.g. "400×250 mm"
+                }
+                else if (leftUnit == ParsedUnitKind.None && rightUnit == ParsedUnitKind.InchWord)
+                {
+                    isInch = true; // e.g. "12x10in" or "12 x 10 in"
+                }
+                else if (leftUnit == ParsedUnitKind.Mm && rightUnit == ParsedUnitKind.Mm)
+                {
+                    isInch = false; // e.g. "300mm x 200mm"
+                }
+                else if (IsInchUnit(leftUnit) && IsInchUnit(rightUnit))
+                {
+                    isInch = true; // e.g. "12\"x10\"" or "12in x 10in"
+                }
+                else
+                {
+                    error = $"Mixed or inconsistent units in size '{input}'. Use either mm on both sides (e.g. '300x200') or inches on both sides (e.g. '12\"x10\"' or '12x10in').";
+                    return false;
+                }
+
+                if (!TryParsePositiveDimension(leftNum, isInch, out double wMm) ||
+                    !TryParsePositiveDimension(rightNum, isInch, out double hMm) ||
+                    wMm <= 1.0 || hMm <= 1.0)
+                {
+                    error = $"Invalid rectangular size '{input}'. Expected e.g. '300x200', '12\"x10\"', or '12x10in'.";
                     return false;
                 }
 
                 spec = new MepSizeSpec
                 {
                     Shape = MepShapeKind.Rectangular,
-                    WidthMm = w,
-                    HeightMm = h
+                    WidthMm = wMm,
+                    HeightMm = hMm
                 };
                 return true;
             }
 
-            // Round diameter ("Ø100", "ø100", "DN100", "DN 100", "D100", "100")
-            string numStr = clean;
-            if (numStr.StartsWith("\u00D8", StringComparison.Ordinal) ||
-                numStr.StartsWith("\u00F8", StringComparison.Ordinal) ||
-                numStr.StartsWith("\u2300", StringComparison.Ordinal))
+            // Round diameter ("Ø100", "DN100", "100", "6\"", "1/2\"", "1 1/2\"", "6in")
+            string roundStr = raw;
+            bool isDnMetric = false;
+            if (roundStr.StartsWith("\u00D8", StringComparison.Ordinal) ||
+                roundStr.StartsWith("\u00F8", StringComparison.Ordinal) ||
+                roundStr.StartsWith("\u2300", StringComparison.Ordinal))
             {
-                numStr = numStr.Substring(1).Trim();
+                roundStr = roundStr.Substring(1).Trim();
             }
-            else if (numStr.StartsWith("DN", StringComparison.OrdinalIgnoreCase))
+            else if (roundStr.StartsWith("DN", StringComparison.OrdinalIgnoreCase))
             {
-                numStr = numStr.Substring(2).Trim();
+                isDnMetric = true;
+                roundStr = roundStr.Substring(2).Trim();
             }
-            else if (numStr.StartsWith("D", StringComparison.OrdinalIgnoreCase) && numStr.Length > 1 && char.IsDigit(numStr[1]))
+            else if (roundStr.StartsWith("D", StringComparison.OrdinalIgnoreCase) && roundStr.Length > 1 && char.IsDigit(roundStr[1]))
             {
-                numStr = numStr.Substring(1).Trim();
+                roundStr = roundStr.Substring(1).Trim();
             }
 
-            if (!double.TryParse(numStr, NumberStyles.Float, CultureInfo.InvariantCulture, out double dia) || dia <= 1.0)
+            ParsedUnitKind unit = StripTrailingUnit(roundStr, out string diaNum);
+            bool roundInch = IsInchUnit(unit);
+            if (isDnMetric && roundInch)
             {
-                error = $"Invalid round size '{input}'. Expected e.g. 'Ø100', 'DN100', or '100'.";
+                error = $"Mixed units in size '{input}': DN is metric and cannot be combined with inches.";
+                return false;
+            }
+
+            if (!TryParsePositiveDimension(diaNum, roundInch, out double diaMm) || diaMm <= 1.0)
+            {
+                error = $"Invalid round size '{input}'. Expected e.g. 'Ø100', 'DN100', '100', '6\"', or '1 1/2\"'.";
                 return false;
             }
 
             spec = new MepSizeSpec
             {
                 Shape = MepShapeKind.Round,
-                DiameterMm = dia
+                DiameterMm = diaMm
             };
+            return true;
+        }
+
+        private static bool IsInchUnit(ParsedUnitKind u) => u == ParsedUnitKind.InchQuote || u == ParsedUnitKind.InchWord;
+
+        private static ParsedUnitKind StripTrailingUnit(string s, out string numberPart)
+        {
+            string trimmed = s.Trim();
+            if (trimmed.EndsWith("\"", StringComparison.Ordinal) || trimmed.EndsWith("\u2033", StringComparison.Ordinal))
+            {
+                numberPart = trimmed.Substring(0, trimmed.Length - 1).Trim();
+                return ParsedUnitKind.InchQuote;
+            }
+            if (trimmed.EndsWith("inches", StringComparison.OrdinalIgnoreCase))
+            {
+                numberPart = trimmed.Substring(0, trimmed.Length - 6).Trim();
+                return ParsedUnitKind.InchWord;
+            }
+            if (trimmed.EndsWith("inch", StringComparison.OrdinalIgnoreCase))
+            {
+                numberPart = trimmed.Substring(0, trimmed.Length - 4).Trim();
+                return ParsedUnitKind.InchWord;
+            }
+            if (trimmed.EndsWith("in", StringComparison.OrdinalIgnoreCase))
+            {
+                numberPart = trimmed.Substring(0, trimmed.Length - 2).Trim();
+                return ParsedUnitKind.InchWord;
+            }
+            if (trimmed.EndsWith("mm", StringComparison.OrdinalIgnoreCase))
+            {
+                numberPart = trimmed.Substring(0, trimmed.Length - 2).Trim();
+                return ParsedUnitKind.Mm;
+            }
+
+            numberPart = trimmed;
+            return ParsedUnitKind.None;
+        }
+
+        private static bool TryParsePositiveDimension(string numStr, bool isInch, out double valueMm)
+        {
+            valueMm = 0.0;
+            if (string.IsNullOrWhiteSpace(numStr)) return false;
+
+            string s = numStr.Trim();
+            double rawVal;
+
+            if (isInch && s.IndexOf('/') >= 0)
+            {
+                if (!TryParseImperialFraction(s, out rawVal))
+                    return false;
+            }
+            else
+            {
+                if (!double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out rawVal))
+                    return false;
+            }
+
+            if (double.IsNaN(rawVal) || double.IsInfinity(rawVal) || rawVal <= 0.0)
+                return false;
+
+            valueMm = isInch ? Math.Round(rawVal * MmPerInch, 4) : rawVal;
+            return true;
+        }
+
+        private static bool TryParseImperialFraction(string s, out double inches)
+        {
+            inches = 0.0;
+            // Supports "1/2", "1 1/2", "1-1/2"
+            string normalized = s.Trim();
+            double whole = 0.0;
+            string fracPart = normalized;
+
+            int sep = normalized.IndexOf(' ');
+            if (sep < 0)
+                sep = normalized.IndexOf('-');
+
+            if (sep > 0)
+            {
+                string wholeStr = normalized.Substring(0, sep).Trim();
+                fracPart = normalized.Substring(sep + 1).Trim();
+                if (!double.TryParse(wholeStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out whole) || whole < 0.0)
+                    return false;
+            }
+
+            string[] parts = fracPart.Split('/');
+            if (parts.Length != 2) return false;
+
+            if (!double.TryParse(parts[0].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out double num) ||
+                !double.TryParse(parts[1].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out double den))
+                return false;
+
+            if (num <= 0.0 || den <= 0.0) return false;
+
+            inches = whole + (num / den);
             return true;
         }
 
@@ -289,6 +442,7 @@ namespace ZG.Mcp.Core
         /// <summary>
         /// Plans a simple orthogonal route (at most 3 legs) between two 3D points with Z-first or XY-first
         /// priority and obstacle clearance checking against world bounding boxes (mm).
+        /// Axis offsets strictly under 25 mm are snapped to the start axis so no tiny legs are created.
         /// </summary>
         public static bool TryPlanOrthogonalRoute(
             Vec3Mm startMm,
@@ -297,7 +451,8 @@ namespace ZG.Mcp.Core
             double clearanceMm,
             IReadOnlyList<BboxMm> obstacles,
             out OrthogonalRoutePlan plan,
-            out string error)
+            out string error,
+            double minElbowLegMm = 0.0)
         {
             plan = null;
             error = null;
@@ -308,82 +463,111 @@ namespace ZG.Mcp.Core
                 return false;
             }
 
-            if (Distance3D(startMm, endMm) < ModellingMath.MinEdgeLengthMm)
+            double dx = Math.Abs(endMm.X - startMm.X);
+            double dy = Math.Abs(endMm.Y - startMm.Y);
+            double dz = Math.Abs(endMm.Z - startMm.Z);
+
+            // Snap axis offsets under 25 mm to start so we never generate zero or tiny legs.
+            double effX = dx < AxisSnapThresholdMm ? startMm.X : endMm.X;
+            double effY = dy < AxisSnapThresholdMm ? startMm.Y : endMm.Y;
+            double effZ = dz < AxisSnapThresholdMm ? startMm.Z : endMm.Z;
+            var effectiveEnd = new Vec3Mm(effX, effY, effZ);
+
+            int activeAxes = (dx >= AxisSnapThresholdMm ? 1 : 0) +
+                             (dy >= AxisSnapThresholdMm ? 1 : 0) +
+                             (dz >= AxisSnapThresholdMm ? 1 : 0);
+
+            if (activeAxes == 0)
             {
-                error = "Start and end points are too close (< 1.2 mm).";
+                error = $"Start and end points differ by less than {AxisSnapThresholdMm} mm on every axis (dx={Math.Round(dx, 1)}, dy={Math.Round(dy, 1)}, dz={Math.Round(dz, 1)} mm); no valid orthogonal route leg can be built.";
                 return false;
             }
 
+            double endGapMm = Math.Round(Distance3D(effectiveEnd, endMm), 3);
             bool zFirst = string.Equals(order?.Trim(), "z_first", StringComparison.OrdinalIgnoreCase);
 
             var candidates = new List<(string Strategy, List<Vec3Mm> Points)>();
 
-            // Candidate 1: direct single axis-aligned leg if two coordinates match
-            int diffAxes = (Math.Abs(endMm.X - startMm.X) >= 1.0 ? 1 : 0) +
-                           (Math.Abs(endMm.Y - startMm.Y) >= 1.0 ? 1 : 0) +
-                           (Math.Abs(endMm.Z - startMm.Z) >= 1.0 ? 1 : 0);
-            if (diffAxes == 1)
+            if (activeAxes == 1)
             {
-                candidates.Add(("direct", new List<Vec3Mm> { startMm, endMm }));
-            }
-
-            // Build primary and alternate orthogonal candidates (<= 3 legs)
-            var xyFirst = new List<(string, List<Vec3Mm>)>
-            {
-                ("xy_first_x_y_z", CollapseCollinear(new[]
-                {
-                    startMm,
-                    new Vec3Mm(endMm.X, startMm.Y, startMm.Z),
-                    new Vec3Mm(endMm.X, endMm.Y, startMm.Z),
-                    endMm
-                })),
-                ("xy_first_y_x_z", CollapseCollinear(new[]
-                {
-                    startMm,
-                    new Vec3Mm(startMm.X, endMm.Y, startMm.Z),
-                    new Vec3Mm(endMm.X, endMm.Y, startMm.Z),
-                    endMm
-                }))
-            };
-
-            var zFirstList = new List<(string, List<Vec3Mm>)>
-            {
-                ("z_first_z_x_y", CollapseCollinear(new[]
-                {
-                    startMm,
-                    new Vec3Mm(startMm.X, startMm.Y, endMm.Z),
-                    new Vec3Mm(endMm.X, startMm.Y, endMm.Z),
-                    endMm
-                })),
-                ("z_first_z_y_x", CollapseCollinear(new[]
-                {
-                    startMm,
-                    new Vec3Mm(startMm.X, startMm.Y, endMm.Z),
-                    new Vec3Mm(startMm.X, endMm.Y, endMm.Z),
-                    endMm
-                }))
-            };
-
-            if (zFirst)
-            {
-                candidates.AddRange(zFirstList);
-                candidates.AddRange(xyFirst);
+                candidates.Add(("direct", new List<Vec3Mm> { startMm, effectiveEnd }));
             }
             else
             {
-                candidates.AddRange(xyFirst);
-                candidates.AddRange(zFirstList);
+                var xyFirst = new List<(string, List<Vec3Mm>)>
+                {
+                    ("xy_first_x_y_z", CollapseCollinear(new[]
+                    {
+                        startMm,
+                        new Vec3Mm(effectiveEnd.X, startMm.Y, startMm.Z),
+                        new Vec3Mm(effectiveEnd.X, effectiveEnd.Y, startMm.Z),
+                        effectiveEnd
+                    })),
+                    ("xy_first_y_x_z", CollapseCollinear(new[]
+                    {
+                        startMm,
+                        new Vec3Mm(startMm.X, effectiveEnd.Y, startMm.Z),
+                        new Vec3Mm(effectiveEnd.X, effectiveEnd.Y, startMm.Z),
+                        effectiveEnd
+                    }))
+                };
+
+                var zFirstList = new List<(string, List<Vec3Mm>)>
+                {
+                    ("z_first_z_x_y", CollapseCollinear(new[]
+                    {
+                        startMm,
+                        new Vec3Mm(startMm.X, startMm.Y, effectiveEnd.Z),
+                        new Vec3Mm(effectiveEnd.X, startMm.Y, effectiveEnd.Z),
+                        effectiveEnd
+                    })),
+                    ("z_first_z_y_x", CollapseCollinear(new[]
+                    {
+                        startMm,
+                        new Vec3Mm(startMm.X, startMm.Y, effectiveEnd.Z),
+                        new Vec3Mm(startMm.X, effectiveEnd.Y, effectiveEnd.Z),
+                        effectiveEnd
+                    }))
+                };
+
+                if (zFirst)
+                {
+                    candidates.AddRange(zFirstList);
+                    candidates.AddRange(xyFirst);
+                }
+                else
+                {
+                    candidates.AddRange(xyFirst);
+                    candidates.AddRange(zFirstList);
+                }
             }
 
             List<BboxMm> expandedObstacles = obstacles == null
                 ? new List<BboxMm>()
                 : obstacles.Where(b => b != null).Select(b => ViewMath.ExpandBbox(b, clearanceMm)).ToList();
 
+            double shortestRejectedLegMm = double.MaxValue;
+            double requiredElbowLegMm = Math.Max(AxisSnapThresholdMm, minElbowLegMm);
+            bool anyBlockedByObstacle = false;
+
             foreach (var (strategy, pts) in candidates)
             {
                 if (pts.Count < 2 || pts.Count > 4) continue; // at most 3 legs
-                if (PathHasShortLeg(pts, ModellingMath.MinEdgeLengthMm)) continue;
-                if (PathHitsAnyObstacle(pts, expandedObstacles)) continue;
+
+                double minRequired = pts.Count > 2 ? requiredElbowLegMm : AxisSnapThresholdMm;
+                double minLeg = FindShortestLegMm(pts);
+                if (minLeg < minRequired - 1e-6)
+                {
+                    if (minLeg < shortestRejectedLegMm)
+                        shortestRejectedLegMm = minLeg;
+                    continue;
+                }
+
+                if (PathHitsAnyObstacle(pts, expandedObstacles))
+                {
+                    anyBlockedByObstacle = true;
+                    continue;
+                }
 
                 double totalLen = 0.0;
                 for (int i = 0; i < pts.Count - 1; i++)
@@ -393,13 +577,32 @@ namespace ZG.Mcp.Core
                 {
                     PointsMm = pts,
                     TotalLengthMm = Math.Round(totalLen, 2),
-                    Strategy = strategy
+                    Strategy = strategy,
+                    StartGapMm = 0.0,
+                    EndGapMm = endGapMm
                 };
                 return true;
             }
 
+            if (!anyBlockedByObstacle && shortestRejectedLegMm < double.MaxValue)
+            {
+                error = $"Shortest route leg ({Math.Round(shortestRejectedLegMm, 1)} mm) is shorter than the minimum length required for an elbow ({Math.Round(requiredElbowLegMm, 1)} mm).";
+                return false;
+            }
+
             error = $"All orthogonal 3-leg candidate routes between start and end collide with existing elements (clearance {clearanceMm} mm).";
             return false;
+        }
+
+        private static double FindShortestLegMm(List<Vec3Mm> pts)
+        {
+            double shortest = double.MaxValue;
+            for (int i = 0; i < pts.Count - 1; i++)
+            {
+                double len = Distance3D(pts[i], pts[i + 1]);
+                if (len < shortest) shortest = len;
+            }
+            return shortest;
         }
 
         /// <summary>
@@ -508,16 +711,6 @@ namespace ZG.Mcp.Core
                     if (SegmentIntersectsAabb(pts[i], pts[i + 1], obstacles[j]))
                         return true;
                 }
-            }
-            return false;
-        }
-
-        private static bool PathHasShortLeg(List<Vec3Mm> pts, double minLegMm)
-        {
-            for (int i = 0; i < pts.Count - 1; i++)
-            {
-                if (Distance3D(pts[i], pts[i + 1]) < minLegMm)
-                    return true;
             }
             return false;
         }

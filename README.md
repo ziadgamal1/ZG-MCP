@@ -18,11 +18,12 @@ ZG MCP **never** pretends to talk to Revit when Revit is closed.
 - **`src/ZG.Mcp.Shim`** (`net8.0`, `zg-mcp.exe`): stdio ↔ localhost HTTP proxy with live session discovery (`--revit 2024`, `--pid <N>`).
 - **Single-source version**: defined once in `Directory.Build.props` (`ZgMcpVersion`) and surfaced in the ZG MCP window title, `revit_status`, MCP `serverInfo`, and the Windows installer filename.
 
-## Tools (Z0–Z4 + Z6a Families — 61 Tools)
+## Tools (Z0–Z4 + Z6a Families — 62 Tools)
 
 | Tool | Permission | Description |
 |---|---|---|
 | `revit_status` | Read Only | ZG MCP version, Revit version/build, open documents, active doc/view, permission profile, uptime |
+| `get_operation` | Read Only | Poll status or retrieve the final result of a timed-out `STILL_RUNNING` operation without waiting on Revit's API thread |
 | `model_summary` | Read Only | Levels (mm), grids, phases, worksets, links (loaded?), top 40 category counts, units, path, worksharing |
 | `find_elements` | Read Only | Search by category, family, type, level, parameter equals/contains, active view, or bbox (mm); paginated (50/page) |
 | `get_element` | Read Only | Inspect by `id` or `uniqueId`: instance + type parameters, location (mm), bbox (mm), level, host, MEP connectors, workset, phase |
@@ -57,7 +58,7 @@ ZG MCP **never** pretends to talk to Revit when Revit is closed.
 | `create_conduits` | Model | Create conduit polyline routes with automatic elbows (`dry_run`) |
 | `connect_elements` | Model | Connect MEP connectors via auto/direct/union/transition/elbow/tee (`dry_run`) |
 | `disconnect` | Model | Disconnect connectors between two MEP elements or all connectors on one element (`dry_run`) |
-| `place_mep_equipment` | Model | Place mechanical/electrical equipment with optional pipe/duct auto-connect (`dry_run`) |
+| `place_mep_equipment` | Model | Place mechanical, electrical, or plumbing equipment (R23+) with optional pipe/duct auto-connect (`dry_run`) |
 | `place_fixtures` | Model | Place plumbing/lighting/sprinkler fixtures with optional host face and connect (`dry_run`) |
 | `place_terminals` | Model | Place air terminals (diffusers/grilles) with optional ceiling face host and duct connect (`dry_run`) |
 | `size_and_slope` | Model | Resize MEP segments/runs and apply pipe slopes keeping start fixed (`dry_run`) |

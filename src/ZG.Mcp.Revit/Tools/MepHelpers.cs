@@ -99,7 +99,7 @@ namespace ZG.Mcp.Revit.Tools
             {
                 if (!MepMath.TryParseSize(sizeStr, out size, out string parseErr))
                 {
-                    error = ToolResult.Error("INVALID_PARAMS", parseErr, "Pass size such as 'Ø100', 'DN50', or '300x200'.");
+                    error = ToolResult.Error("INVALID_PARAMS", parseErr, "Pass size such as 'Ø100', 'DN50', '300x200', '12\"x10\"', '12x10in', '6\"', or '1 1/2\"'.");
                     return false;
                 }
                 if (!allowRect && size.Shape == MepShapeKind.Rectangular)
@@ -212,6 +212,153 @@ namespace ZG.Mcp.Revit.Tools
             return 100.0;
         }
 
+        public static MepShapeKind? MapConnectorProfile(ConnectorProfileType profile)
+        {
+            switch (profile)
+            {
+                case ConnectorProfileType.Round: return MepShapeKind.Round;
+                case ConnectorProfileType.Rectangular: return MepShapeKind.Rectangular;
+                case ConnectorProfileType.Oval: return MepShapeKind.Oval;
+                default: return null;
+            }
+        }
+
+        public static bool HasValidElbowRule(MEPCurveType curveType)
+        {
+            if (curveType == null) return false;
+            RoutingPreferenceManager rpm = curveType.RoutingPreferenceManager;
+            if (rpm == null) return false;
+
+            int count = rpm.GetNumberOfRules(RoutingPreferenceRuleGroupType.Elbows);
+            for (int i = 0; i < count; i++)
+            {
+                RoutingPreferenceRule rule = rpm.GetRule(RoutingPreferenceRuleGroupType.Elbows, i);
+                if (rule != null &&
+                    RevitCompat.IsValidId(rule.MEPPartId) &&
+                    curveType.Document.GetElement(rule.MEPPartId) != null)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        public static List<MepTypeCandidate> CollectDuctTypeCandidates(Document doc, out Dictionary<long, DuctType> byId)
+        {
+            byId = new Dictionary<long, DuctType>();
+            var list = new List<MepTypeCandidate>();
+            foreach (DuctType dt in new FilteredElementCollector(doc).OfClass(typeof(DuctType)).Cast<DuctType>())
+            {
+                if (dt == null) continue;
+                long id = RevitCompat.GetIdValue(dt.Id);
+                byId[id] = dt;
+                list.Add(new MepTypeCandidate(
+                    id,
+                    RevitModellingHelpers.FormatTypeLabel(dt),
+                    dt.Name,
+                    MapConnectorProfile(dt.Shape),
+                    HasValidElbowRule(dt)));
+            }
+            return list;
+        }
+
+        public static List<MepTypeCandidate> CollectPipeTypeCandidates(Document doc, out Dictionary<long, PipeType> byId)
+        {
+            byId = new Dictionary<long, PipeType>();
+            var list = new List<MepTypeCandidate>();
+            foreach (PipeType pt in new FilteredElementCollector(doc).OfClass(typeof(PipeType)).Cast<PipeType>())
+            {
+                if (pt == null) continue;
+                long id = RevitCompat.GetIdValue(pt.Id);
+                byId[id] = pt;
+                list.Add(new MepTypeCandidate(
+                    id,
+                    RevitModellingHelpers.FormatTypeLabel(pt),
+                    pt.Name,
+                    MepShapeKind.Round,
+                    HasValidElbowRule(pt)));
+            }
+            return list;
+        }
+
+        public static DuctType ResolveDuctType(
+            Document doc,
+            long? typeId,
+            string typeName,
+            MepShapeKind? desiredShape,
+            bool routeHasBend,
+            out bool chosenAutomatically,
+            out ToolResult error)
+        {
+            if (typeId.HasValue || !string.IsNullOrWhiteSpace(typeName))
+            {
+                chosenAutomatically = false;
+                return RevitModellingHelpers.ResolveElementType<DuctType>(doc, typeId, typeName, null, out error);
+            }
+
+            chosenAutomatically = true;
+            error = null;
+            List<MepTypeCandidate> candidates = CollectDuctTypeCandidates(doc, out Dictionary<long, DuctType> byId);
+            MepTypeCandidate selected = MepRoutingSelection.SelectAutoType(candidates, desiredShape, routeHasBend);
+            if (selected != null && byId.TryGetValue(selected.Id, out DuctType resolved))
+                return resolved;
+
+            error = ToolResult.Error(
+                "TYPE_NOT_FOUND",
+                $"No DuctType loaded in '{doc.Title}'.",
+                "Load a duct type into the Revit model first.");
+            return null;
+        }
+
+        public static PipeType ResolvePipeType(
+            Document doc,
+            long? typeId,
+            string typeName,
+            bool routeHasBend,
+            out bool chosenAutomatically,
+            out ToolResult error)
+        {
+            if (typeId.HasValue || !string.IsNullOrWhiteSpace(typeName))
+            {
+                chosenAutomatically = false;
+                return RevitModellingHelpers.ResolveElementType<PipeType>(doc, typeId, typeName, null, out error);
+            }
+
+            chosenAutomatically = true;
+            error = null;
+            List<MepTypeCandidate> candidates = CollectPipeTypeCandidates(doc, out Dictionary<long, PipeType> byId);
+            MepTypeCandidate selected = MepRoutingSelection.SelectAutoType(candidates, MepShapeKind.Round, routeHasBend);
+            if (selected != null && byId.TryGetValue(selected.Id, out PipeType resolved))
+                return resolved;
+
+            error = ToolResult.Error(
+                "TYPE_NOT_FOUND",
+                $"No PipeType loaded in '{doc.Title}'.",
+                "Load a pipe type into the Revit model first.");
+            return null;
+        }
+
+        public static string BuildNoFittingFix(Document doc, MEPCurve curve, string defaultFix)
+        {
+            if (curve is Duct duct)
+            {
+                MepShapeKind? shape = duct.DuctType != null ? MapConnectorProfile(duct.DuctType.Shape) : null;
+                List<MepTypeCandidate> candidates = CollectDuctTypeCandidates(doc, out _);
+                List<string> elbowTypes = MepRoutingSelection.GetElbowCapableTypeNames(candidates, shape, maxCount: 5);
+                return MepRoutingSelection.BuildNoFittingFix(defaultFix, elbowTypes, "ductType");
+            }
+
+            if (curve is Pipe)
+            {
+                List<MepTypeCandidate> candidates = CollectPipeTypeCandidates(doc, out _);
+                List<string> elbowTypes = MepRoutingSelection.GetElbowCapableTypeNames(candidates, MepShapeKind.Round, maxCount: 5);
+                return MepRoutingSelection.BuildNoFittingFix(defaultFix, elbowTypes, "pipeType");
+            }
+
+            return defaultFix;
+        }
+
         public static bool TryInsertElbowAtBend(
             Document doc,
             MEPCurve seg1,
@@ -240,20 +387,28 @@ namespace ZG.Mcp.Revit.Tools
                 elbow = doc.Create.NewElbowFitting(c1, c2);
                 if (elbow == null)
                 {
+                    string fix = BuildNoFittingFix(
+                        doc,
+                        seg1,
+                        "Configure an elbow family for this size and angle in the type's Routing Preferences.");
                     error = ToolResult.Error(
                         "NO_FITTING",
                         $"Revit returned null when creating elbow fitting at {turnAngleDeg} deg bend.",
-                        "Configure an elbow family for this size and angle in the type's Routing Preferences.");
+                        fix);
                     return false;
                 }
                 return true;
             }
             catch (Exception ex)
             {
+                string fix = BuildNoFittingFix(
+                    doc,
+                    seg1,
+                    "Check the pipe/duct/tray/conduit type's Routing Preferences (elbow family and size range) or adjust the bend angle.");
                 error = ToolResult.Error(
                     "NO_FITTING",
                     $"Cannot create elbow at {turnAngleDeg} deg bend: {ex.Message}",
-                    "Check the pipe/duct/tray/conduit type's Routing Preferences (elbow family and size range) or adjust the bend angle.");
+                    fix);
                 return false;
             }
         }

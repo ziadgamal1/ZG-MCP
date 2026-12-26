@@ -258,7 +258,11 @@ namespace ZG.Mcp.Revit.Tools
             switch (kind)
             {
                 case MepPlacementKind.Equipment:
+#if !REVIT2022
+                    allowedCats = new[] { BuiltInCategory.OST_MechanicalEquipment, BuiltInCategory.OST_ElectricalEquipment, BuiltInCategory.OST_PlumbingEquipment };
+#else
                     allowedCats = new[] { BuiltInCategory.OST_MechanicalEquipment, BuiltInCategory.OST_ElectricalEquipment };
+#endif
                     kindLabel = "MEP equipment";
                     break;
                 case MepPlacementKind.Fixture:

@@ -153,7 +153,7 @@ namespace ZG.Mcp.Revit.Tools
             if (doc == null) return docErr;
 
             UIDocument activeUiDoc = uiApp.ActiveUIDocument;
-            if (activeUiDoc == null || !ReferenceEquals(activeUiDoc.Document, doc))
+            if (activeUiDoc == null || activeUiDoc.Document == null || !activeUiDoc.Document.Equals(doc))
             {
                 return ToolResult.Error(
                     "DOCUMENT_NOT_ACTIVE",
@@ -786,40 +786,31 @@ namespace ZG.Mcp.Revit.Tools
                 bool needsTempOverrides = highlightIds.Count > 0 || regionMm != null;
                 if (needsTempOverrides)
                 {
-                    // Apply temporary highlight overrides / crop inside a rolled-back transaction so
+                    // Apply temporary highlight overrides / crop inside a failure-protected rolled-back transaction so
                     // the model and undo stack are 100% untouched afterward.
-                    using (var tx = new Transaction(doc, "ZG: view capture temporary graphics"))
+                    RevitTransactionHelper.RunRolledBack(doc, "ZG: view capture temporary graphics", txWarnings =>
                     {
-                        tx.Start();
-                        try
+                        if (highlightIds.Count > 0)
                         {
-                            if (highlightIds.Count > 0)
+                            OverrideGraphicSettings ogs = BuildHighlightOverrides(doc);
+                            foreach (ElementId hid in highlightIds)
                             {
-                                OverrideGraphicSettings ogs = BuildHighlightOverrides(doc);
-                                foreach (ElementId hid in highlightIds)
-                                {
-                                    if (doc.GetElement(hid) != null)
-                                        view.SetElementOverrides(hid, ogs);
-                                    else
-                                        warnings.Add($"Highlight element {RevitCompat.GetIdValue(hid)} not found.");
-                                }
+                                if (doc.GetElement(hid) != null)
+                                    view.SetElementOverrides(hid, ogs);
+                                else
+                                    txWarnings.Add($"Highlight element {RevitCompat.GetIdValue(hid)} not found.");
                             }
-
-                            if (regionMm != null)
-                            {
-                                ApplyWorldCropToView(view, regionMm);
-                                view.CropBoxActive = true;
-                            }
-
-                            doc.Regenerate();
-                            doc.ExportImage(opts);
                         }
-                        finally
+
+                        if (regionMm != null)
                         {
-                            if (tx.GetStatus() == TransactionStatus.Started)
-                                tx.RollBack();
+                            ApplyWorldCropToView(view, regionMm);
+                            view.CropBoxActive = true;
                         }
-                    }
+
+                        doc.Regenerate();
+                        doc.ExportImage(opts);
+                    }, warnings);
                 }
                 else
                 {
@@ -935,7 +926,7 @@ namespace ZG.Mcp.Revit.Tools
             if (allowActiveDefault)
             {
                 View active = uiApp.ActiveUIDocument?.ActiveView;
-                if (active != null && ReferenceEquals(active.Document, doc))
+                if (active != null && active.Document != null && active.Document.Equals(doc))
                     return active;
             }
 

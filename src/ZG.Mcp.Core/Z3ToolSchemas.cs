@@ -57,9 +57,9 @@ namespace ZG.Mcp.Core
                     ["pointsMm"] = PointListSchema("Ordered route vertices [x,y,z] in mm (>=2 points)."),
                     ["systemType"] = new JObject { ["type"] = "string", ["description"] = "PipingSystemType name (e.g. 'Domestic Cold Water', 'Sanitary')." },
                     ["systemTypeId"] = new JObject { ["type"] = "integer", ["description"] = "Optional PipingSystemType ElementId." },
-                    ["pipeType"] = new JObject { ["type"] = "string", ["description"] = "PipeType name (optional; defaults to first PipeType)." },
+                    ["pipeType"] = new JObject { ["type"] = "string", ["description"] = "PipeType name (optional; prefers a type with elbow rules when the route has bends)." },
                     ["pipeTypeId"] = new JObject { ["type"] = "integer", ["description"] = "Optional PipeType ElementId." },
-                    ["size"] = new JObject { ["type"] = "string", ["description"] = "Nominal pipe diameter as string (e.g. 'Ø100', 'DN50', '50')." },
+                    ["size"] = new JObject { ["type"] = "string", ["description"] = "Nominal pipe diameter in mm or inches (e.g. 'Ø100', 'DN50', '50', '6\"', '1 1/2\"')." },
                     ["diameterMm"] = new JObject { ["type"] = "number", ["description"] = "Nominal pipe diameter in mm (alternative to 'size')." },
                     ["level"] = new JObject { ["type"] = "string", ["description"] = "Reference level name." },
                     ["levelId"] = new JObject { ["type"] = "integer", ["description"] = "Optional Level ElementId." },
@@ -85,9 +85,9 @@ namespace ZG.Mcp.Core
                     ["pointsMm"] = PointListSchema("Ordered route vertices [x,y,z] in mm (>=2 points)."),
                     ["systemType"] = new JObject { ["type"] = "string", ["description"] = "MechanicalSystemType name (e.g. 'Supply Air', 'Return Air', 'Exhaust Air')." },
                     ["systemTypeId"] = new JObject { ["type"] = "integer", ["description"] = "Optional MechanicalSystemType ElementId." },
-                    ["ductType"] = new JObject { ["type"] = "string", ["description"] = "DuctType name (optional; matched to round/rect shape when omitted)." },
+                    ["ductType"] = new JObject { ["type"] = "string", ["description"] = "DuctType name (optional; matched to shape and elbow rules when omitted)." },
                     ["ductTypeId"] = new JObject { ["type"] = "integer", ["description"] = "Optional DuctType ElementId." },
-                    ["size"] = new JObject { ["type"] = "string", ["description"] = "Duct size: '300x200' (rectangular) or 'Ø250' (round)." },
+                    ["size"] = new JObject { ["type"] = "string", ["description"] = "Duct size in mm or inches: '300x200', '12\"x10\"', '12x10in', 'Ø250', or '10\"'." },
                     ["diameterMm"] = new JObject { ["type"] = "number", ["description"] = "Round duct diameter in mm (alternative to 'size')." },
                     ["widthMm"] = new JObject { ["type"] = "number", ["description"] = "Rectangular duct width in mm (use with heightMm)." },
                     ["heightMm"] = new JObject { ["type"] = "number", ["description"] = "Rectangular duct height in mm (use with widthMm)." },
@@ -227,7 +227,7 @@ namespace ZG.Mcp.Core
 
         public static readonly ToolSchemaSpec PlaceMepEquipment = new ToolSchemaSpec(
             name: "place_mep_equipment",
-            description: "Place mechanical or electrical equipment (AHU, FCU, pump, panel, etc.) at [x,y,z] mm with level, rotation, and optional connection to a pipe/duct. Example: {\"type\":\"FCU: 600 CFM\",\"pointMm\":[3000,2000,2800],\"level\":\"Level 1\"}",
+            description: "Place mechanical, electrical, or plumbing equipment (AHU, FCU, pump, water heater, panel, etc.) at [x,y,z] mm with level, rotation, and optional connection to a pipe/duct. Example: {\"type\":\"FCU: 600 CFM\",\"pointMm\":[3000,2000,2800],\"level\":\"Level 1\"}",
             requiredPermission: PermissionProfile.Model,
             inputSchema: BuildMepPlacementSchema("MEP equipment", includeHostFace: false));
 
@@ -333,7 +333,9 @@ namespace ZG.Mcp.Core
                     },
                     ["clearanceMm"] = new JObject { ["type"] = "number", ["description"] = "Minimum bbox clearance from other model elements in mm (default 50)." },
                     ["systemType"] = new JObject { ["type"] = "string", ["description"] = "Optional system type override (inferred from endpoints when omitted)." },
-                    ["size"] = new JObject { ["type"] = "string", ["description"] = "Optional size override (inferred from start connector when omitted)." },
+                    ["ductType"] = new JObject { ["type"] = "string", ["description"] = "Optional DuctType name for HVAC routes (inferred from start duct or auto-selected with elbow rules when omitted)." },
+                    ["pipeType"] = new JObject { ["type"] = "string", ["description"] = "Optional PipeType name for piping routes (inferred from start pipe or auto-selected with elbow rules when omitted)." },
+                    ["size"] = new JObject { ["type"] = "string", ["description"] = "Optional size override in mm or inches (e.g. '300x200', '12\"x10\"', '6\"'; inferred from start connector when omitted)." },
                     ["dry_run"] = DryRunProp()
                 },
                 ["required"] = new JArray("fromId", "toId"),

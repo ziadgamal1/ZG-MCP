@@ -445,7 +445,7 @@ namespace ZG.Mcp.Revit.Tools
                 return null;
             }
             View active = uiApp.ActiveUIDocument?.ActiveView;
-            if (active != null && ReferenceEquals(active.Document, doc))
+            if (active != null && active.Document != null && active.Document.Equals(doc))
                 return active;
 
             error = ToolResult.Error("NO_ACTIVE_VIEW", "No active view found.", "Open a view or pass viewId/viewName.");

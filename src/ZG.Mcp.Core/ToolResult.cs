@@ -77,12 +77,16 @@ namespace ZG.Mcp.Core
             return new ToolResult(true, summary ?? string.Empty, token, warnList, images, null, null, null);
         }
 
-        public static ToolResult Error(string code, string message, string fix = null)
+        public static ToolResult Error(string code, string message, string fix = null, object data = null)
         {
+            JToken token = data == null
+                ? null
+                : (data as JToken ?? JToken.FromObject(data));
+
             return new ToolResult(
                 false,
                 null,
-                null,
+                token,
                 null,
                 null,
                 string.IsNullOrWhiteSpace(code) ? "TOOL_ERROR" : code,
@@ -103,13 +107,16 @@ namespace ZG.Mcp.Core
                 };
             }
 
-            return new JObject
+            var errObj = new JObject
             {
                 ["ok"] = false,
                 ["code"] = Code,
                 ["message"] = Message,
                 ["fix"] = Fix
             };
+            if (Data != null)
+                errObj["data"] = Data;
+            return errObj;
         }
 
         public JObject ToMcpCallResult(int maxResultBytes = ResultSizer.DefaultMaxBytes)

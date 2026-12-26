@@ -89,6 +89,7 @@ namespace ZG.Mcp.Revit
             application.ControlledApplication.DocumentOpened += OnDocumentOpened;
             application.ControlledApplication.DocumentClosed += OnDocumentClosed;
             application.ViewActivated += OnViewActivated;
+            application.DialogBoxShowing += _dispatcher.OnDialogBoxShowing;
 
             if (_settings.AutoStart)
             {
@@ -113,6 +114,7 @@ namespace ZG.Mcp.Revit
                 application.ControlledApplication.DocumentOpened -= OnDocumentOpened;
                 application.ControlledApplication.DocumentClosed -= OnDocumentClosed;
                 application.ViewActivated -= OnViewActivated;
+                application.DialogBoxShowing -= _dispatcher.OnDialogBoxShowing;
             }
             catch { }
 
