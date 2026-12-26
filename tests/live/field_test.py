@@ -358,6 +358,10 @@ class Fixture:
     def get(self, eid):
         e = self.c.call("get_element", id=eid)
         check(e["id"] == eid, f"wrong element returned for {eid}")
+        # Revit enumerates connectors in no fixed order, even between two plain reads.
+        for conn in e.get("mepConnectors") or []:
+            conn.get("connectedElementIds", []).sort()
+        (e.get("mepConnectors") or []).sort(key=lambda conn: conn["id"])
         return e
 
     def exists(self, eid):
@@ -742,9 +746,10 @@ def stair_run(f, landing):
     created = f.make("create_stairs", **args)
     for d in (preview, created):
         check(len(d["runIds"]) == 1 + landing and len(d["landingIds"]) == int(landing)
-              and d["railingIds"] and d["stairsId"] in d["ids"], f"wrong stair parts: {d}")
+              and d["stairsId"] in d["ids"], f"wrong stair parts: {d}")
         check(d["treadMm"] > 0 and d["risers"] > 1 and abs(d["risers"]*d["riserMm"]-3000) < 5,
               f"invalid stair dimensions: {d}")
+    check(created["railingIds"], f"no railings: {created}")  # Revit adds them after the scope commits.
     e = f.get(created["stairsId"])
     check(e["category"] == "Stairs" and e["bboxMm"]["max"][2] >= f.z+2900
           and e["bboxMm"]["min"][2] <= f.z+200, "no stair spanning both levels")
@@ -764,9 +769,11 @@ def duct_tee(f):
 
 def tee_run(f, duct):
     tool, size = ("create_ducts", "300x200") if duct else ("create_pipes", "100")
+    # The template's "Default" pipe type has no tee in its routing preferences.
+    kind = {} if duct else dict(pipeType="Pipe Types: Standard")
 
     def segment(a, b):
-        eid, = f.make(tool, pointsMm=[a, b], size=size)["segmentIds"]
+        eid, = f.make(tool, pointsMm=[a, b], size=size, **kind)["segmentIds"]
         return eid
 
     header = segment(f.point(), f.point(8000))
