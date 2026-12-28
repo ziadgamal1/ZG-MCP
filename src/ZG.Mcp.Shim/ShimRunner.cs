@@ -140,6 +140,10 @@ namespace ZG.Mcp.Shim
 
             string mcpUrl = $"http://127.0.0.1:{chosen.Port}/mcp";
 
+            // Every agent starts its own shim, so this tag keeps agents apart in Revit's queue.
+            string agentTag = Guid.NewGuid().ToString("N").Substring(0, 4);
+            string agentId = AgentScope.BuildId(null, agentTag);
+
             try
             {
                 while (!sessionCts.IsCancellationRequested)
@@ -163,7 +167,12 @@ namespace ZG.Mcp.Shim
                     if (string.IsNullOrWhiteSpace(line))
                         continue;
 
+                    string clientName = TryReadClientName(line);
+                    if (clientName != null)
+                        agentId = AgentScope.BuildId(clientName, agentTag);
+
                     using var req = new HttpRequestMessage(HttpMethod.Post, mcpUrl);
+                    req.Headers.TryAddWithoutValidation("X-ZG-Client", agentId);
                     req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", chosen.Token);
                     req.Content = new StringContent(line, Encoding.UTF8, "application/json");
 
@@ -283,6 +292,25 @@ namespace ZG.Mcp.Shim
             catch
             {
                 return false;
+            }
+        }
+
+        /// <summary>The client's own name from its initialize message, or null for any other message.</summary>
+        private static string TryReadClientName(string line)
+        {
+            if (line.IndexOf("\"initialize\"", StringComparison.Ordinal) < 0)
+                return null;
+            try
+            {
+                JObject msg = SafeJson.ParseObject(line);
+                if ((string)msg["method"] != "initialize")
+                    return null;
+                JToken name = (msg["params"] as JObject)?["clientInfo"] is JObject info ? info["name"] : null;
+                return name?.Type == JTokenType.String ? (string)name : null;
+            }
+            catch
+            {
+                return null; // The server reports malformed messages.
             }
         }
 

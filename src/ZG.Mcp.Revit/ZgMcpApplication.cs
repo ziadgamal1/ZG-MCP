@@ -168,6 +168,7 @@ namespace ZG.Mcp.Revit
         {
             if (!_httpServer.IsRunning) return;
             _httpServer.Stop();
+            _dispatcher.CancelWaiting();
             UpdateRibbonButton();
             _window?.RefreshState();
         }
@@ -318,6 +319,7 @@ namespace ZG.Mcp.Revit
         {
             try { _window?.Close(); } catch { }
             try { _httpServer?.Stop(); } catch { }
+            try { _dispatcher?.CancelWaiting(); } catch { }
             try { _telemetry?.Dispose(); } catch { }
             _telemetry = null;
         }

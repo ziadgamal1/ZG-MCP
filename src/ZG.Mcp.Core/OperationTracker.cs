@@ -1,6 +1,6 @@
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
 using Newtonsoft.Json.Linq;
@@ -234,7 +234,15 @@ namespace ZG.Mcp.Core
             public ToolResult FinishedResult;
         }
 
-        private readonly ConcurrentQueue<WorkItem> _queue = new ConcurrentQueue<WorkItem>();
+        public const int MaxWaitingPerAgent = 8;
+        public const int MaxWaiting = 32;
+
+        /// <summary>
+        /// How long one turn may keep Revit's thread. It is checked between calls, so a single long call is never cut.
+        /// </summary>
+        public static readonly TimeSpan TurnBudget = TimeSpan.FromMilliseconds(100);
+
+        private readonly AgentQueue<WorkItem> _queue = new AgentQueue<WorkItem>(MaxWaitingPerAgent, MaxWaiting);
         private readonly OperationTracker _operations;
 
         public WorkQueueDispatcher(int maxCompleted = OperationTracker.DefaultMaxCompleted)
@@ -263,7 +271,17 @@ namespace ZG.Mcp.Core
                 Completion = new TaskCompletionSource<ToolResult>(TaskCreationOptions.RunContinuationsAsynchronously)
             };
 
-            _queue.Enqueue(item);
+            EnqueueOutcome outcome = _queue.TryEnqueue(
+                AgentScope.Current, item, waiting => waiting.State.State == WorkItemState.Cancelled);
+            if (outcome != EnqueueOutcome.Accepted)
+            {
+                return ToolResult.Error(
+                    "QUEUE_FULL",
+                    outcome == EnqueueOutcome.AgentFull
+                        ? $"You already have {MaxWaitingPerAgent} calls waiting for Revit; nothing was executed."
+                        : $"{MaxWaiting} calls from all agents are already waiting for Revit; nothing was executed.",
+                    "Nothing was executed. Wait for your earlier calls to finish, then retry. Send one call at a time.");
+            }
 
             bool accepted;
             Exception signalException = null;
@@ -346,9 +364,31 @@ namespace ZG.Mcp.Core
             }
         }
 
-        public void Drain(TContext context, Func<Func<TContext, ToolResult>, TContext, ToolResult> invoke = null)
+        /// <summary>Cancels every call that has not started. Used when the server stops or Revit closes.</summary>
+        public int CancelWaiting()
         {
+            int cancelled = 0;
             while (_queue.TryDequeue(out WorkItem item))
+            {
+                if (!item.State.TryCancel())
+                    continue;
+                cancelled++;
+                item.Completion.TrySetResult(ToolResult.Error(
+                    "SERVER_STOPPED",
+                    "ZG MCP was stopped before Revit started this call; nothing was executed.",
+                    "Nothing was executed. Ask the user to start ZG MCP in Revit again."));
+            }
+            return cancelled;
+        }
+
+        /// <summary>
+        /// Runs waiting calls, one agent after the other, until the queue is empty or the turn budget is used.
+        /// </summary>
+        /// <returns>True when calls are still waiting, so the caller must ask Revit for another turn.</returns>
+        public bool Drain(TContext context, Func<Func<TContext, ToolResult>, TContext, ToolResult> invoke = null)
+        {
+            Stopwatch turn = Stopwatch.StartNew();
+            while (turn.Elapsed < TurnBudget && _queue.TryDequeue(out WorkItem item))
             {
                 if (!item.State.TryStart())
                     continue;
@@ -381,6 +421,7 @@ namespace ZG.Mcp.Core
                 item.State.TryComplete();
                 item.Completion.TrySetResult(result);
             }
+            return _queue.Count > 0;
         }
     }
 }

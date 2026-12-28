@@ -89,7 +89,7 @@ namespace ZG.Mcp.Revit.Dispatch
 
         public void Execute(UIApplication app)
         {
-            _core.Drain(app, (action, uiApp) =>
+            bool more = _core.Drain(app, (action, uiApp) =>
             {
                 var dialogWarnings = new List<string>();
                 ToolResult result;
@@ -115,7 +115,16 @@ namespace ZG.Mcp.Revit.Dispatch
 
                 return result;
             });
+
+            // Give Revit's own work (redraw, saves, the user's clicks) a turn before the next calls.
+            if (more)
+            {
+                _externalEvent.Raise();
+            }
         }
+
+        /// <summary>Cancels calls that have not started, so nothing runs while Revit closes.</summary>
+        public void CancelWaiting() => _core.CancelWaiting();
 
         public string GetName() => "ZG MCP ExternalEvent Dispatcher";
     }

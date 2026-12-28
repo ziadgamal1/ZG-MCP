@@ -148,6 +148,15 @@ zg-mcp.exe connect --all
 zg-mcp.exe disconnect --app claude-desktop
 ```
 
+## Several agents at once
+
+- Calls run one at a time. Agents take turns, and Revit gets its thread back between calls (after about 0.1 s of work), so the window keeps responding.
+- An agent may have 8 calls waiting, all agents together 32. More are refused with `QUEUE_FULL`; nothing runs.
+- An edited element is reserved for that agent for 30 seconds. Another agent's edit gets `ELEMENT_IN_USE` with `retryAfterSeconds`; nothing runs. Reads and dry runs are never blocked.
+- Stopping ZG MCP or closing Revit cancels waiting calls (`SERVER_STOPPED`).
+
+Give each agent its own area or discipline. Direct HTTP clients should send their own `X-ZG-Client` header, so they are not mixed up.
+
 ## Client Configuration Snippets
 
 Replace `<YOUR_USER>` with your Windows username (or use the copy buttons inside the **ZG MCP** window in Revit).

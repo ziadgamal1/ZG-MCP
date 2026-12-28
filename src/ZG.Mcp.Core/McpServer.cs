@@ -99,6 +99,7 @@ namespace ZG.Mcp.Core
         private readonly Action<AuditEntry> _onCallCompleted;
         private readonly McpServerOptions _options;
 
+        private readonly ElementLeases _leases = new ElementLeases();
         private string _lastClientName = "unknown";
 
         public McpServer(
@@ -345,14 +346,23 @@ namespace ZG.Mcp.Core
                             CancellationToken = cancellationToken
                         };
 
-                        try
+                        AgentScope.Current = effectiveClient;
+                        var editedIds = ElementLeases.EditedIds(tool, normalizedArgs);
+                        result = _leases.TryClaim(effectiveClient, editedIds, out var newlyReserved);
+                        if (result == null)
                         {
-                            result = await tool.Handler(normalizedArgs, ctx).ConfigureAwait(false)
-                                ?? ToolResult.Error("TOOL_ERROR", "Tool returned null result.", "Check the Revit Activity Log.");
-                        }
-                        catch (Exception ex)
-                        {
-                            result = ToolResult.Error("TOOL_ERROR", ex.Message, "Check tool arguments or the Revit Activity Log.");
+                            try
+                            {
+                                result = await tool.Handler(normalizedArgs, ctx).ConfigureAwait(false)
+                                    ?? ToolResult.Error("TOOL_ERROR", "Tool returned null result.", "Check the Revit Activity Log.");
+                            }
+                            catch (Exception ex)
+                            {
+                                result = ToolResult.Error("TOOL_ERROR", ex.Message, "Check tool arguments or the Revit Activity Log.");
+                            }
+                            // A timed-out call is still editing in Revit, so it keeps its elements.
+                            _leases.Finish(effectiveClient, editedIds, newlyReserved,
+                                result.IsOk || result.Code == "STILL_RUNNING");
                         }
                     }
                 }
@@ -404,6 +414,7 @@ namespace ZG.Mcp.Core
                 CancellationToken = cancellationToken
             };
 
+            AgentScope.Current = effectiveClient;
             try
             {
                 ResourceContentResult content = await def.Handler(ctx).ConfigureAwait(false);
